@@ -13,6 +13,7 @@ use stm32f4xx_hal::{pac, prelude::*, serial::{Serial, Tx, config::Config}};
 
 mod allocator;
 mod kernel_checks;
+mod model;
 #[cfg(hepha_wasm)]
 use hepha_kernel::wasm::{Runtime, Workspace};
 #[cfg(hepha_wasm)]
@@ -46,11 +47,6 @@ static GUEST_STORAGE_TAKEN: core::sync::atomic::AtomicBool =
 
 static SENDER: Mutex<Cell<Option<Thread>>> = Mutex::new(Cell::new(None));
 
-unsafe extern "C" {
-    fn classify(seed: u32) -> u32;
-    fn refine(seed: u32) -> u32;
-}
-
 fn header(index: usize, value: u32) {
     HEPHA_EXECUTION_WITNESS[index].store(value, SeqCst);
 }
@@ -65,7 +61,7 @@ fn elapsed(round: u32) -> u32 {
 }
 
 fn infer_native(stage: u32, seed: u32) -> u32 {
-    unsafe { if stage == 0 { classify(seed) } else { refine(seed) } }
+    if stage == 0 { model::classify(seed) } else { model::refine(seed) }
 }
 
 extern "C" fn inference() -> ! {

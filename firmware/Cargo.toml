@@ -18,9 +18,6 @@ cortex-m = "=0.7.7"
 cortex-m-rt = "=0.7.5"
 stm32f4xx-hal = { version = "=0.17.1", features = ["rt", "stm32f407"] }
 
-[build-dependencies]
-cc = "=1.2.19"
-
 [profile.release]
 codegen-units = 1
 lto = true

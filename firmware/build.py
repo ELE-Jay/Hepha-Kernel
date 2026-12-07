@@ -16,7 +16,7 @@ def build(args):
     output.mkdir(parents=True, exist_ok=True)
     arm_bin = args.arm_bin.resolve()
     target = Path(os.environ.get("CARGO_TARGET_DIR", output / "target")).resolve()
-    env = dict(os.environ, HEPHA_ARM_CC=str(arm_bin / "arm-none-eabi-gcc"),
+    env = dict(os.environ,
                CARGO_TARGET_DIR=str(target), CARGO_PROFILE_RELEASE_DEBUG="0")
     env.pop("HEPHA_GUEST_DIR", None)
     if args.guest_dir:

@@ -14,11 +14,10 @@ kernel's priority checks. [MeldRT integration](docs/meldrt-integration.md)
 
 ## Wasm execution
 
-The [Hepha Wasm interpreter](firmware/src/wasm) is written in safe Rust.
-Clang and `wasm-ld` compile the C model and test fixtures into `.wasm`
-modules. The Rust runtime validates and interprets those modules on the board.
-The CPU executes the compiled interpreter instructions. The firmware uses the
-interpreter execution mode.
+The [model](firmware/model.rs) is written in Rust. Hepha builds the same
+implementation for native STM32 execution and compiles it to `.wasm` with
+`rustc --target wasm32v1-none`. The [Rust Wasm interpreter](firmware/src/wasm)
+validates and executes the module on the board.
 
 The supported profile includes i32 arithmetic, direct calls, structured
 branches, globals, and one fixed 64 KiB linear memory. The runtime limits
@@ -29,18 +28,17 @@ up to two i32 arguments and returns one i32 result.
 
 ## Build
 
-Use Rust 1.85.1 with the `thumbv7em-none-eabihf` target, Arm GNU Embedded
-7-2018-q2-update, Clang and LLD 10, and Python 3.
+Use Rust 1.85.1 with the `thumbv7em-none-eabihf` and `wasm32v1-none`
+targets, Arm GNU binutils, and Python 3.
 
 ```sh
 git clone https://github.com/ELE-Jay/Hepha-Kernel.git
 cd Hepha-Kernel
-rustup target add thumbv7em-none-eabihf --toolchain 1.85.1
+rustup target add thumbv7em-none-eabihf wasm32v1-none --toolchain 1.85.1
 export RUSTUP_TOOLCHAIN=1.85.1
 
-arm_bin=$(dirname "$(command -v arm-none-eabi-gcc)")
-llvm_bin=$(dirname "$(command -v clang)")
-sh firmware/guest/build.sh build/guests "$llvm_bin"
+arm_bin=$(dirname "$(command -v arm-none-eabi-objcopy)")
+sh firmware/guest/build.sh build/guests
 python3 firmware/build.py --arm-bin "$arm_bin" --guest-dir build/guests --output build/board
 ```
 
@@ -74,5 +72,5 @@ python3 tools/capture.py --replay --build build/board --output runs/f407
 
 Each reset checks native kernel behavior and Wasm admission, isolation, and
 recovery. The workload tests native and Wasm inference with both fixed-priority
-dispatch and MeldRT. See the [current board results](results/stm32f407-rust-wasm.md)
-and the [prior Hepha board results](results/stm32f407-hepha.md).
+dispatch and MeldRT. See the [Rust model board results](results/stm32f407-rust-model.md)
+and the [earlier Wasm interpreter results](results/stm32f407-rust-wasm.md).

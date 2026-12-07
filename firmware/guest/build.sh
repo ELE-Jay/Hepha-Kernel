@@ -3,22 +3,18 @@ set -eu
 
 here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 output=$1
-llvm=$2
+rustc=${RUSTC:-rustc}
 mkdir -p "$output"
-output=$(CDPATH= cd -- "$output" && pwd)
-clang="$llvm/clang"
-ld="$llvm/wasm-ld"
 
-"$clang" --target=wasm32 -ffreestanding -fno-builtin -O2 -c "$here/../model.c" -o "$output/model.o"
-"$clang" --target=wasm32 -ffreestanding -O2 -c "$here/guest_controls.c" -o "$output/controls.o"
-"$clang" --target=wasm32 -ffreestanding -O2 -c "$here/guest_import.c" -o "$output/import.o"
-"$clang" --target=wasm32 -ffreestanding -O2 -c "$here/guest_counter.c" -o "$output/counter.o"
-
-link_guest() {
-    "$ld" --no-entry --strip-all -z stack-size=4096 --initial-memory=65536 --max-memory=65536 "$@"
+compile_guest() {
+    "$rustc" --edition 2024 --target wasm32v1-none --crate-type cdylib \
+        --check-cfg 'cfg(startup_hook)' \
+        -C opt-level=s -C lto=fat -C codegen-units=1 -C panic=abort -C strip=symbols \
+        -C link-arg=-zstack-size=4096 -C link-arg=--initial-memory=65536 \
+        -C link-arg=--max-memory=65536 "$@"
 }
-link_guest --export=classify --export=refine --export=guest_load --export=guest_store \
-    --export=guest_grow --export=guest_loop "$output/model.o" "$output/controls.o" -o "$output/model.wasm"
-link_guest --allow-undefined --export=request_register "$output/import.o" -o "$output/import.wasm"
-link_guest --export=add --export=sum3 "$output/counter.o" -o "$output/counter.wasm"
-link_guest --export=__post_instantiate "$output/counter.o" -o "$output/startup-hook.wasm"
+
+compile_guest "$here/model.rs" -o "$output/model.wasm"
+compile_guest "$here/import.rs" -o "$output/import.wasm"
+compile_guest "$here/counter.rs" -o "$output/counter.wasm"
+compile_guest "$here/counter.rs" --cfg startup_hook -o "$output/startup-hook.wasm"
