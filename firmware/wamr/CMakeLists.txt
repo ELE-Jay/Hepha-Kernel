@@ -1,6 +1,7 @@
 cmake_minimum_required(VERSION 3.10)
 project(meldrt_wamr C ASM)
 
+set(WAMR_ROOT_DIR "${CMAKE_CURRENT_SOURCE_DIR}/upstream")
 set(WAMR_BUILD_PLATFORM "meldrt")
 set(WAMR_BUILD_TARGET "THUMBV7")
 set(WAMR_BUILD_INTERP 1)

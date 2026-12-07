@@ -1,0 +1,27 @@
+[package]
+name = "hepha-kernel"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+path = "src/kernel/lib.rs"
+
+[[bin]]
+name = "hepha-f407"
+path = "main.rs"
+test = false
+bench = false
+
+[dependencies]
+buddy_system_allocator = { version = "=0.11.0", default-features = false }
+cortex-m = "=0.7.7"
+cortex-m-rt = "=0.7.5"
+stm32f4xx-hal = { version = "=0.17.1", features = ["rt", "stm32f407"] }
+
+[build-dependencies]
+cc = "=1.2.19"
+
+[profile.release]
+codegen-units = 1
+lto = true
+panic = "abort"

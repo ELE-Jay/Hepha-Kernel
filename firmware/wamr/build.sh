@@ -2,10 +2,9 @@
 set -eu
 
 here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
-wamr=$(CDPATH= cd -- "$1" && pwd)
-output=$2
-llvm=$3
-arm=$4
+output=$1
+llvm=$2
+arm=$3
 mkdir -p "$output"
 output=$(CDPATH= cd -- "$output" && pwd)
 clang="$llvm/clang"
@@ -29,5 +28,5 @@ cmake -S "$here" -B "$output" -G Ninja \
     -DCMAKE_SYSTEM_NAME=Generic -DCMAKE_SYSTEM_PROCESSOR=arm \
     -DCMAKE_TRY_COMPILE_TARGET_TYPE=STATIC_LIBRARY -DCMAKE_BUILD_TYPE=MinSizeRel \
     -DCMAKE_C_COMPILER="$arm/arm-none-eabi-gcc" -DCMAKE_C_FLAGS="$arch" \
-    -DCMAKE_ASM_FLAGS="$arch" -DWAMR_ROOT_DIR="$wamr"
+    -DCMAKE_ASM_FLAGS="$arch"
 cmake --build "$output" -- -j2
