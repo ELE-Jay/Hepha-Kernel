@@ -1,0 +1,6 @@
+[submodule "rust-thread"]
+	path = third_party/rust-thread
+	url = https://github.com/OSH-2025/oooooS.git
+[submodule "wamr"]
+	path = third_party/wamr
+	url = https://github.com/wasm-micro-runtime/wasm-micro-runtime.git

@@ -57,6 +57,8 @@ def prepare(upstream, source):
     for dest, name in (
         ("src/main.rs", "main.rs"),
         ("src/joint.rs", "joint.rs"),
+        ("src/wasm.rs", "wasm.rs"),
+        ("src/wasm_checks.rs", "wasm_checks.rs"),
         ("src/rtthread_rt/hardware/context.rs", "context.rs"),
         ("src/rtthread_rt/mem/allocator.rs", "allocator.rs"),
         ("build.rs", "build.rs"),
@@ -126,7 +128,8 @@ def build(args):
 
 if __name__ == "__main__":
     cli = argparse.ArgumentParser(description=__doc__)
-    cli.add_argument("--upstream", type=Path, required=True)
+    cli.add_argument("--upstream", type=Path,
+                     default=HERE.parent / "third_party/rust-thread/src/RusT-thread")
     cli.add_argument("--output", type=Path, required=True)
     cli.add_argument("--arm-bin", type=Path, required=True)
     cli.add_argument("--wamr-lib", type=Path)

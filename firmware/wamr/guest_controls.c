@@ -6,9 +6,10 @@ uint32_t guest_load(uint32_t address)
     return *(volatile uint8_t *)(uintptr_t)address;
 }
 
-void guest_store(uint32_t address, uint32_t value)
+uint32_t guest_store(uint32_t address, uint32_t value)
 {
     *(volatile uint8_t *)(uintptr_t)address = (uint8_t)value;
+    return (uint8_t)value;
 }
 
 uint32_t guest_grow(uint32_t pages)

@@ -4,7 +4,7 @@
 
 extern crate alloc;
 
-use alloc::sync::Arc;
+use alloc::{boxed::Box, sync::Arc};
 use core::panic::PanicInfo;
 use core::sync::atomic::{AtomicU32, Ordering::SeqCst};
 use cortex_m::{asm, peripheral::{DWT, scb::SystemHandler}};
@@ -19,6 +19,10 @@ macro_rules! hprint { ($($tt:tt)*) => { () }; }
 
 mod joint;
 mod rtthread_rt;
+#[cfg(meldrt_wamr)]
+mod wasm;
+#[cfg(meldrt_wamr)]
+mod wasm_checks;
 
 use rtthread_rt::hardware::{rt_interrupt_enter, rt_interrupt_leave};
 use rtthread_rt::ipc::{Semaphore, rt_sem_new, rt_sem_release, rt_sem_wait};
@@ -28,7 +32,7 @@ use rtthread_rt::thread::{
     rt_thread_create, rt_thread_startup,
 };
 
-const MAGIC: u32 = 0x4d525431;
+const MAGIC: u32 = 0x48455032;
 const DONE: u32 = 0x444f4e45;
 const HEADER: usize = 8;
 const FIELDS: usize = 11;
@@ -38,7 +42,7 @@ const RECORDS: usize = (SEEDS * MODES) as usize;
 
 #[used]
 #[unsafe(no_mangle)]
-static MELDRT_WITNESS: [AtomicU32; HEADER + RECORDS * FIELDS] =
+static HEPHA_WITNESS: [AtomicU32; HEADER + RECORDS * FIELDS] =
     [const { AtomicU32::new(0) }; HEADER + RECORDS * FIELDS];
 
 static ROUND: AtomicU32 = AtomicU32::new(0);
@@ -53,22 +57,18 @@ lazy_static! {
 unsafe extern "C" {
     fn classify(seed: u32) -> u32;
     fn refine(seed: u32) -> u32;
-    #[cfg(meldrt_wamr)]
-    fn meldrt_sandbox_start() -> u32;
-    #[cfg(meldrt_wamr)]
-    fn meldrt_sandbox_predict(stage: u32, seed: u32, result: &mut u32) -> i32;
 }
 
 fn header(index: usize, value: u32) {
-    MELDRT_WITNESS[index].store(value, SeqCst);
+    HEPHA_WITNESS[index].store(value, SeqCst);
 }
 
 fn put(round: u32, index: usize, value: u32) {
-    MELDRT_WITNESS[HEADER + round as usize * FIELDS + index].store(value, SeqCst);
+    HEPHA_WITNESS[HEADER + round as usize * FIELDS + index].store(value, SeqCst);
 }
 
 fn elapsed(round: u32) -> u32 {
-    let begin = MELDRT_WITNESS[HEADER + round as usize * FIELDS + 3].load(SeqCst);
+    let begin = HEPHA_WITNESS[HEADER + round as usize * FIELDS + 3].load(SeqCst);
     DWT::cycle_count().wrapping_sub(begin)
 }
 
@@ -80,27 +80,30 @@ fn give(gate: &Arc<Semaphore>) {
     assert_eq!(rt_sem_release(gate.clone()), RT_EOK);
 }
 
-fn infer(mode: u32, stage: u32, seed: u32) -> u32 {
-    #[cfg(meldrt_wamr)]
-    if mode >= 2 {
-        let mut result = 0;
-        // The guest only receives scalar input and returns a scalar output.
-        let ok = unsafe { meldrt_sandbox_predict(stage, seed, &mut result) };
-        assert_eq!(ok, 1);
-        return result;
-    }
-    unsafe {
-        if stage == 0 { classify(seed) } else { refine(seed) }
-    }
-}
-
 extern "C" fn inference(_: usize) -> ! {
     #[cfg(meldrt_wamr)]
-    {
-        let controls = unsafe { meldrt_sandbox_start() };
-        header(5, controls);
-        assert_eq!(controls, 0xff);
-    }
+    let mut runtime = wasm::Runtime::take().expect("initialize WAMR");
+    #[cfg(meldrt_wamr)]
+    let mut guest = {
+        let checks = wasm_checks::run(&mut runtime);
+        header(5, checks);
+        assert_eq!(checks, wasm_checks::PASSED);
+        runtime.load(wasm_checks::MODEL).expect("load the inference guest")
+    };
+    let mut infer = |mode, stage, seed| {
+        #[cfg(meldrt_wamr)]
+        if mode >= 2 {
+            let (name, fuel) = if stage == 0 {
+                (c"classify", wasm_checks::FIRST_FUEL)
+            } else {
+                (c"refine", wasm_checks::REFINE_FUEL)
+            };
+            return guest.call(name, &[seed], fuel).expect("invoke the inference guest");
+        }
+        unsafe {
+            if stage == 0 { classify(seed) } else { refine(seed) }
+        }
+    };
     give(&FINISHED); // Initialization and isolation checks are outside the timed jobs.
     loop {
         take(&INFER);
@@ -141,7 +144,29 @@ extern "C" fn sender(_: usize) -> ! {
     }
 }
 
+fn kernel_checks() {
+    use rtthread_rt::timer::{clock::rt_tick_get, timer::{RtTimer, rt_timer_start}};
+
+    // Exercise the board kernel allocator independently of the WAMR pool.
+    let value = Box::new(AtomicU32::new(7));
+    let addr = value.as_ref() as *const AtomicU32 as usize;
+    assert!((0x1000_0000..0x1000_8000).contains(&addr));
+    assert_eq!(value.load(SeqCst), 7);
+    drop(value);
+    header(7, 1);
+
+    // Block on a native semaphore and wake from the real SysTick timer path.
+    let start = rt_tick_get();
+    let callback = Box::new(|| give(&FINISHED));
+    let timer = RtTimer::new("check", 0, 0, Some(callback), 2, 0);
+    rt_timer_start(Arc::new(Mutex::new(timer)));
+    take(&FINISHED);
+    assert!(rt_tick_get().wrapping_sub(start) >= 2);
+    header(7, 3);
+}
+
 extern "C" fn supervisor(_: usize) -> ! {
+    kernel_checks();
     let a = rt_thread_create("inference", inference as usize, 8192, 12, 200);
     let b = rt_thread_create("uart", sender as usize, 2048, 13, 200);
     rt_thread_startup(a.clone());

@@ -17,6 +17,10 @@ SEEDS = tuple(range(1, 9))
 MODES = ("native-fixed", "native-checkpoint", "wamr-fixed", "wamr-checkpoint")
 CLOCK_HZ = 84_000_000
 MASK32 = (1 << 32) - 1
+WITNESS_VERSIONS = {"MELDRT_WITNESS": 1, "HEPHA_WITNESS": 2}
+WITNESS_MAGIC = {1: 0x4d525431, 2: 0x48455032}
+ISOLATION_MASK = {1: 0xff, 2: 0xfff}
+KERNEL_MASK = {1: 0, 2: 3}
 
 
 def classify(seed):
@@ -44,24 +48,26 @@ def refine(seed):
 def witness_symbol(build):
     for line in (build / "symbols.txt").read_text().splitlines():
         values = line.split()
-        if len(values) == 4 and values[3] == "MELDRT_WITNESS":
+        if len(values) == 4 and values[3] in WITNESS_VERSIONS:
             addr, size = (int(value, 16) for value in values[:2])
             require(0x20000000 <= addr < addr + size <= 0x20020000, "Witness outside SRAM")
-            return addr, size
+            return addr, size, WITNESS_VERSIONS[values[3]]
     raise ValueError("Missing firmware witness")
 
 
-def decode(raw, modes):
+def decode(raw, modes, version):
     require(modes in (2, 4) and len(raw) == WITNESS_HEADER.size + RECORD.size * len(SEEDS) * modes,
             "Invalid witness length or mode count")
-    magic, state, frequency, observed_modes, count, isolation, fault, reserved = (
+    magic, state, frequency, observed_modes, count, isolation, fault, kernel = (
         WITNESS_HEADER.unpack_from(raw))
-    require(magic == 0x4d525431 and state == 0x444f4e45,
+    require(magic == WITNESS_MAGIC[version] and state == 0x444f4e45,
             "Incomplete firmware witness (status={:#010x}, fault={:#010x}, "
-            "completed={}, isolation={:#04x})".format(state, fault, count, isolation))
+            "completed={}, isolation={:#04x}, kernel={:#04x})".format(
+                state, fault, count, isolation, kernel))
     require(frequency == CLOCK_HZ and observed_modes == modes
-            and isolation == (255 if modes == 4 else 0) and reserved == 0,
-            "Clock, runtime variant, or sandbox control differs")
+            and isolation == (ISOLATION_MASK[version] if modes == 4 else 0)
+            and kernel == KERNEL_MASK[version],
+            "Clock, runtime variant, or control result differs")
     require(count == len(SEEDS) * modes, "Missing task records")
     results = []
     for round_id, record in enumerate(RECORD.iter_unpack(raw[WITNESS_HEADER.size:])):
@@ -103,13 +109,14 @@ def run(args):
         require(args.board_reference is not None, "Board reference is required for capture")
         chip = read(args.board_reference)
         guard = uid_guard(chip["uid"])
-        addr, size = witness_symbol(args.build)
+        addr, size, version = witness_symbol(args.build)
         modes = {WITNESS_HEADER.size + RECORD.size * len(SEEDS) * m: m for m in (2, 4)}[size]
         binary = args.build / "workload.bin"
         plan = dict(firmware_sha256=sha(binary), elf_sha256=sha(args.build / "workload.elf"),
                     uid=chip["uid"], original_flash=chip["original_flash"],
                     reference_sha256=sha(args.board_reference), witness_address=addr,
-                    witness_size=size, modes=modes, resets=args.resets, capture_delay_ms=1200)
+                    witness_size=size, witness_version=version, modes=modes,
+                    resets=args.resets, capture_delay_ms=1200)
         args.output.mkdir(parents=True, exist_ok=False)
         freeze(args.output / "protocol.json", plan)
         signal.signal(signal.SIGTERM, interrupted)
@@ -126,11 +133,12 @@ def run(args):
                 )
                 openocd(args.output / "reset-{}.log".format(reset), command)
                 freeze(raw.with_suffix(".json"), dict(sha256=sha(raw), reset=reset))
-                decode(raw.read_bytes(), modes)
+                decode(raw.read_bytes(), modes, version)
     plan = read(args.output / "protocol.json")
+    version = plan.get("witness_version", 1)
     require(sha(args.build / "workload.bin") == plan["firmware_sha256"]
             and sha(args.build / "workload.elf") == plan["elf_sha256"]
-            and witness_symbol(args.build) == (plan["witness_address"], plan["witness_size"]),
+            and witness_symbol(args.build) == (plan["witness_address"], plan["witness_size"], version),
             "Firmware or witness identity differs")
     restored = next(args.output.glob("connection-*/restored.json"))
     require(read(restored)["flash_sha256"] == plan["original_flash"], "Missing restore proof")
@@ -138,7 +146,7 @@ def run(args):
     for reset in range(1, plan["resets"] + 1):
         raw = args.output / "reset-{}.bin".format(reset)
         require(sha(raw) == read(raw.with_suffix(".json"))["sha256"], "Capture digest differs")
-        reset_rows = decode(raw.read_bytes(), plan["modes"])
+        reset_rows = decode(raw.read_bytes(), plan["modes"], version)
         all_rows.extend(dict(row, reset=reset) for row in reset_rows)
     summary = {}
     for mode in MODES[:plan["modes"]]:
@@ -155,7 +163,9 @@ def run(args):
                                        for row in rows) / 84, 2),
         )
     result = dict(resets=plan["resets"], modes=summary,
-                  isolation_mask=255 if plan["modes"] == 4 else 0)
+                  isolation_mask=ISOLATION_MASK[version] if plan["modes"] == 4 else 0)
+    if version >= 2:
+        result.update(witness_version=version, kernel_mask=KERNEL_MASK[version])
     freeze(args.output / "verified.json", dict(summary=result, records=all_rows))
     print(json.dumps(result, indent=2, sort_keys=True))
 

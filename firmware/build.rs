@@ -22,7 +22,13 @@ fn main() {
     model.compile("meldrt_model");
 
     if let Ok(dir) = env::var("MELDRT_WAMR_LIB_DIR") {
-        let runtime = PathBuf::from(dir).join("libmeldrt_wamr.a");
+        let dir = PathBuf::from(dir);
+        let runtime = dir.join("libmeldrt_wamr.a");
+        for image in ["model.wasm", "import.wasm", "counter.wasm", "startup-hook.wasm"] {
+            let path = dir.join(image);
+            println!("cargo:rerun-if-changed={}", path.display());
+            fs::copy(path, out.join(image)).unwrap();
+        }
         println!("cargo:rustc-cfg=meldrt_wamr");
         println!("cargo:rerun-if-changed={}", runtime.display());
         println!("cargo:rustc-link-arg=--start-group");
