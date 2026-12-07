@@ -1,0 +1,12 @@
+/.deps/
+/build/
+/runs/
+__pycache__/
+*.pyc
+*.elf
+*.bin
+*.wasm
+*.log
+*.tar.gz
+*.zip
+.DS_Store
