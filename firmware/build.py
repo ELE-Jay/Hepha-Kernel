@@ -16,11 +16,11 @@ def build(args):
     output.mkdir(parents=True, exist_ok=True)
     arm_bin = args.arm_bin.resolve()
     target = Path(os.environ.get("CARGO_TARGET_DIR", output / "target")).resolve()
-    env = dict(os.environ, MELDRT_ARM_CC=str(arm_bin / "arm-none-eabi-gcc"),
+    env = dict(os.environ, HEPHA_ARM_CC=str(arm_bin / "arm-none-eabi-gcc"),
                CARGO_TARGET_DIR=str(target), CARGO_PROFILE_RELEASE_DEBUG="0")
-    env.pop("MELDRT_WAMR_LIB_DIR", None)
-    if args.wamr_lib:
-        env["MELDRT_WAMR_LIB_DIR"] = str(args.wamr_lib.resolve())
+    env.pop("HEPHA_GUEST_DIR", None)
+    if args.guest_dir:
+        env["HEPHA_GUEST_DIR"] = str(args.guest_dir.resolve())
     mode = ["--offline"] if args.offline else []
     subprocess.run(["cargo", "build", "--bin", "hepha-f407", "--locked", "--release",
                     "--target", TARGET, "--jobs", "2", *mode],
@@ -40,6 +40,6 @@ if __name__ == "__main__":
     cli = argparse.ArgumentParser(description=__doc__)
     cli.add_argument("--output", type=Path, required=True)
     cli.add_argument("--arm-bin", type=Path, required=True)
-    cli.add_argument("--wamr-lib", type=Path)
+    cli.add_argument("--guest-dir", type=Path)
     cli.add_argument("--offline", action="store_true")
     build(cli.parse_args())

@@ -5,7 +5,10 @@
 extern crate alloc;
 
 mod arch;
+pub mod meldrt;
 mod scheduler;
+#[path = "../wasm/mod.rs"]
+pub mod wasm;
 
 use core::cell::{Cell, RefCell};
 use cortex_m::{
@@ -125,6 +128,12 @@ pub fn handoff(recipient: Thread) -> bool {
     });
     asm::isb();
     accepted
+}
+
+/// Apply MeldRT's released-checkpoint test before the kernel offers the CPU.
+pub fn inference_checkpoint(recipient: Thread, state: meldrt::ReadyPair, release_us: u32) -> bool {
+    meldrt::meldrt_joint_released_checkpoint_pair(state, release_us) == 1
+        && handoff(recipient)
 }
 
 /// A fixed-capacity counting semaphore. A release is safe from a board ISR.

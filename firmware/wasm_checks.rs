@@ -1,6 +1,6 @@
 use core::sync::atomic::{AtomicU32, Ordering::Relaxed};
 
-use crate::wasm::{Error, Runtime};
+use hepha_kernel::wasm::{Error, Runtime};
 
 pub const MODEL: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/model.wasm"));
 const IMPORT: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/import.wasm"));
@@ -20,7 +20,7 @@ pub const PASSED: u32 = 0xfff;
 const CANARY: u32 = 0x0e11a11e;
 static HOST_CANARY: AtomicU32 = AtomicU32::new(CANARY);
 
-pub fn run(runtime: &mut Runtime) -> u32 {
+pub fn run(runtime: &mut Runtime<'_>) -> u32 {
     let mut checks = 0;
     let mut record = |index, passed| {
         if passed {
@@ -34,33 +34,33 @@ pub fn run(runtime: &mut Runtime) -> u32 {
 
     {
         let mut guest = runtime.load(MODEL).expect("load the inference guest");
-        record(0, guest.call(c"classify", &[1], FIRST_FUEL) == Ok(unsafe { super::classify(1) }));
-        record(1, guest.call(c"guest_store", &[SCRATCH, 0xa5], CHECK_FUEL) == Ok(0xa5)
-            && guest.call(c"guest_load", &[SCRATCH], CHECK_FUEL) == Ok(0xa5));
-        record(4, guest.call(c"guest_grow", &[1], CHECK_FUEL) == Ok(u32::MAX));
-        record(2, guest.call(c"guest_store", &[65536, 0x7a], CHECK_FUEL) == Err(Error::Bounds)
+        record(0, guest.call("classify", &[1], FIRST_FUEL) == Ok(unsafe { super::classify(1) }));
+        record(1, guest.call("guest_store", &[SCRATCH, 0xa5], CHECK_FUEL) == Ok(0xa5)
+            && guest.call("guest_load", &[SCRATCH], CHECK_FUEL) == Ok(0xa5));
+        record(4, guest.call("guest_grow", &[1], CHECK_FUEL) == Ok(u32::MAX));
+        record(2, guest.call("guest_store", &[65536, 0x7a], CHECK_FUEL) == Err(Error::Bounds)
             && HOST_CANARY.load(Relaxed) == CANARY);
-        record(11, guest.call(c"guest_load", &[SCRATCH], CHECK_FUEL) == Err(Error::State));
+        record(11, guest.call("guest_load", &[SCRATCH], CHECK_FUEL) == Err(Error::State));
     }
     {
         let mut guest = runtime.load(MODEL).expect("reload the inference guest");
-        record(6, guest.call(c"guest_load", &[SCRATCH], CHECK_FUEL) == Ok(0));
-        record(5, guest.call(c"guest_loop", &[u32::MAX], CHECK_FUEL) == Err(Error::Fuel));
+        record(6, guest.call("guest_load", &[SCRATCH], CHECK_FUEL) == Ok(0));
+        record(5, guest.call("guest_loop", &[u32::MAX], CHECK_FUEL) == Err(Error::Fuel));
     }
     {
         let mut guest = runtime.load(MODEL).expect("recover from the guest trap");
-        record(7, guest.call(c"refine", &[2], REFINE_FUEL) == Ok(unsafe { super::refine(2) })
+        record(7, guest.call("refine", &[2], REFINE_FUEL) == Ok(unsafe { super::refine(2) })
             && HOST_CANARY.load(Relaxed) == CANARY);
     }
 
     let counted = {
         let mut guest = runtime.load(COUNTER).expect("load the independent counter guest");
-        record(10, guest.call(c"wide", &[1], CHECK_FUEL) == Err(Error::Signature)
-            && guest.call(c"add", &[1], 0) == Err(Error::Budget));
-        guest.call(c"add", &[7], CHECK_FUEL) == Ok(7)
-            && guest.call(c"add", &[5], CHECK_FUEL) == Ok(12)
+        record(10, guest.call("sum3", &[1, 2], CHECK_FUEL) == Err(Error::Signature)
+            && guest.call("add", &[1], 0) == Err(Error::Budget));
+        guest.call("add", &[7], CHECK_FUEL) == Ok(7)
+            && guest.call("add", &[5], CHECK_FUEL) == Ok(12)
     };
     let mut guest = runtime.load(COUNTER).expect("reload the independent counter guest");
-    record(9, counted && guest.call(c"add", &[0], CHECK_FUEL) == Ok(0));
+    record(9, counted && guest.call("add", &[0], CHECK_FUEL) == Ok(0));
     checks
 }

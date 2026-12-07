@@ -13,15 +13,17 @@ from stm32f4 import (
 
 WITNESS_HEADER = struct.Struct("<8I")
 RECORD = struct.Struct("<11I")
+MELDRT_RECORD = struct.Struct("<14I")
 SEEDS = tuple(range(1, 9))
 MODES = ("native-fixed", "native-checkpoint", "wamr-fixed", "wamr-checkpoint")
+MELDRT_MODES = ("native-fixed", "native-meldrt", "wasm-fixed", "wasm-meldrt")
 CLOCK_HZ = 84_000_000
 MASK32 = (1 << 32) - 1
 WITNESS_VERSIONS = {"MELDRT_WITNESS": 1, "HEPHA_WITNESS": 2,
-                    "HEPHA_KERNEL_WITNESS": 3}
-WITNESS_MAGIC = {1: 0x4d525431, 2: 0x48455032, 3: 0x48455033}
-ISOLATION_MASK = {1: 0xff, 2: 0xfff, 3: 0xfff}
-KERNEL_MASK = {1: 0, 2: 3, 3: 0x1f}
+                    "HEPHA_KERNEL_WITNESS": 3, "HEPHA_EXECUTION_WITNESS": 4}
+WITNESS_MAGIC = {1: 0x4d525431, 2: 0x48455032, 3: 0x48455033, 4: 0x48455034}
+ISOLATION_MASK = {1: 0xff, 2: 0xfff, 3: 0xfff, 4: 0xfff}
+KERNEL_MASK = {1: 0, 2: 3, 3: 0x1f, 4: 0x1f}
 
 
 def classify(seed):
@@ -56,8 +58,27 @@ def witness_symbol(build):
     raise ValueError("Missing firmware witness")
 
 
+def checkpoint_evidence(mode, follow_up, inference, checkpoint, values):
+    remaining, peer_due, report_due = values
+    if mode % 2 == 0 or not follow_up:
+        require(values == (0, 0, 0), "Unexpected MeldRT input in a fixed or short job")
+        return False, {}
+    expected = (1000, 6000) if mode < 2 else (10000, 1500000)
+    expected_remaining = ((checkpoint - inference + 83) // 84) * 64
+    require((peer_due, report_due) == expected and remaining == expected_remaining,
+            "MeldRT deadline or continuation estimate differs")
+    now = checkpoint // 84
+    peer_first = now + 800
+    report_first = now + remaining + 800
+    selected = remaining > 0 and peer_first <= peer_due < report_first <= report_due
+    return selected, dict(estimated_continuation_us=remaining,
+                          peer_deadline_us=peer_due, report_deadline_us=report_due)
+
+
 def decode(raw, modes, version):
-    require(modes in (2, 4) and len(raw) == WITNESS_HEADER.size + RECORD.size * len(SEEDS) * modes,
+    wire = MELDRT_RECORD if version >= 4 else RECORD
+    names = MELDRT_MODES if version >= 4 else MODES
+    require(modes in (2, 4) and len(raw) == WITNESS_HEADER.size + wire.size * len(SEEDS) * modes,
             "Invalid witness length or mode count")
     magic, state, frequency, observed_modes, count, isolation, fault, kernel = (
         WITNESS_HEADER.unpack_from(raw))
@@ -71,8 +92,8 @@ def decode(raw, modes, version):
             "Clock, runtime variant, or control result differs")
     require(count == len(SEEDS) * modes, "Missing task records")
     results = []
-    for round_id, record in enumerate(RECORD.iter_unpack(raw[WITNESS_HEADER.size:])):
-        mode, seed, handoff, start, inference, checkpoint, end, tx, tc, first, tail = record
+    for round_id, record in enumerate(wire.iter_unpack(raw[WITNESS_HEADER.size:])):
+        mode, seed, handoff, start, inference, checkpoint, end, tx, tc, first, tail = record[:11]
         require((mode, seed) == (round_id // len(SEEDS), SEEDS[round_id % len(SEEDS)]),
                 "Unexpected task identity")
         expected = classify(seed)
@@ -84,15 +105,19 @@ def decode(raw, modes, version):
         # 8 bytes, each with a start and stop bit, at 115200 bps.
         require((tc - tx) * 1_000_000 >= 670 * CLOCK_HZ,
                 "USART service finished before wire transmission")
-        require(handoff == int(mode % 2 == 1 and follow_up), "Unexpected dispatch decision")
+        selected = mode % 2 == 1 and follow_up
+        evidence = {}
+        if version >= 4:
+            selected, evidence = checkpoint_evidence(mode, follow_up, inference, checkpoint, record[11:])
+        require(handoff == int(selected), "Unexpected dispatch decision")
         if handoff:
             require(checkpoint <= tx < tc < end, "Sender was not dispatched at inference checkpoint")
         else:
             require(end <= tx, "Native priority or no-follow-up control differs")
-        results.append(dict(mode=MODES[mode], seed=seed, follow_up=follow_up, handoff=bool(handoff),
+        results.append(dict(mode=names[mode], seed=seed, follow_up=follow_up, handoff=bool(handoff),
                             release_cycle=start, inference_cycle=inference,
                             checkpoint_cycle=checkpoint, prediction_cycle=end,
-                            send_cycle=tx, transmit_complete_cycle=tc))
+                            send_cycle=tx, transmit_complete_cycle=tc, **evidence))
     return results
 
 
@@ -111,13 +136,14 @@ def run(args):
         chip = read(args.board_reference)
         guard = uid_guard(chip["uid"])
         addr, size, version = witness_symbol(args.build)
-        modes = {WITNESS_HEADER.size + RECORD.size * len(SEEDS) * m: m for m in (2, 4)}[size]
+        wire = MELDRT_RECORD if version >= 4 else RECORD
+        modes = {WITNESS_HEADER.size + wire.size * len(SEEDS) * m: m for m in (2, 4)}[size]
         binary = args.build / "workload.bin"
         plan = dict(firmware_sha256=sha(binary), elf_sha256=sha(args.build / "workload.elf"),
                     uid=chip["uid"], original_flash=chip["original_flash"],
                     reference_sha256=sha(args.board_reference), witness_address=addr,
                     witness_size=size, witness_version=version, modes=modes,
-                    resets=args.resets, capture_delay_ms=1200)
+                    resets=args.resets, capture_delay_ms=5000 if version >= 4 else 1200)
         args.output.mkdir(parents=True, exist_ok=False)
         freeze(args.output / "protocol.json", plan)
         signal.signal(signal.SIGTERM, interrupted)
@@ -150,7 +176,8 @@ def run(args):
         reset_rows = decode(raw.read_bytes(), plan["modes"], version)
         all_rows.extend(dict(row, reset=reset) for row in reset_rows)
     summary = {}
-    for mode in MODES[:plan["modes"]]:
+    names = MELDRT_MODES if version >= 4 else MODES
+    for mode in names[:plan["modes"]]:
         rows = [row for row in all_rows if row["mode"] == mode]
         follow_ups = [row for row in rows if row["follow_up"]]
         summary[mode] = dict(
@@ -163,6 +190,10 @@ def run(args):
             first_stage_us=round(median(row["checkpoint_cycle"] - row["inference_cycle"]
                                        for row in rows) / 84, 2),
         )
+        if version >= 4:
+            summary[mode]["uart_within_deadline"] = sum(
+                row["transmit_complete_cycle"] <= (1000 if mode.startswith("native") else 10000) * 84
+                for row in rows)
     result = dict(resets=plan["resets"], modes=summary,
                   isolation_mask=ISOLATION_MASK[version] if plan["modes"] == 4 else 0)
     if version >= 2:

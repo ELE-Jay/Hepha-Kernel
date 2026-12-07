@@ -13,22 +13,22 @@ use stm32f4xx_hal::{pac, prelude::*, serial::{Serial, Tx, config::Config}};
 
 mod allocator;
 mod kernel_checks;
-#[cfg(meldrt_wamr)]
-mod wasm;
-#[cfg(meldrt_wamr)]
+#[cfg(hepha_wasm)]
+use hepha_kernel::wasm::{Runtime, Workspace};
+#[cfg(hepha_wasm)]
 mod wasm_checks;
 
-const MAGIC: u32 = 0x48455033;
+const MAGIC: u32 = 0x48455034;
 const DONE: u32 = 0x444f4e45;
 const HEADER: usize = 8;
-const FIELDS: usize = 11;
+const FIELDS: usize = 14;
 const SEEDS: u32 = 8;
-const MODES: u32 = if cfg!(meldrt_wamr) { 4 } else { 2 };
+const MODES: u32 = if cfg!(hepha_wasm) { 4 } else { 2 };
 const RECORDS: usize = (SEEDS * MODES) as usize;
 
 #[used]
 #[unsafe(no_mangle)]
-static HEPHA_KERNEL_WITNESS: [AtomicU32; HEADER + RECORDS * FIELDS] =
+static HEPHA_EXECUTION_WITNESS: [AtomicU32; HEADER + RECORDS * FIELDS] =
     [const { AtomicU32::new(0) }; HEADER + RECORDS * FIELDS];
 
 static ROUND: AtomicU32 = AtomicU32::new(0);
@@ -37,6 +37,13 @@ static TX: Mutex<RefCell<Option<Tx<pac::USART2, u8>>>> = Mutex::new(RefCell::new
 static INFER: Semaphore = Semaphore::new(0, 1);
 static SEND: Semaphore = Semaphore::new(0, 1);
 static FINISHED: Semaphore = Semaphore::new(0, 2);
+
+#[cfg(hepha_wasm)]
+static mut GUEST_STORAGE: Workspace = Workspace::new();
+#[cfg(hepha_wasm)]
+static GUEST_STORAGE_TAKEN: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+
 static SENDER: Mutex<Cell<Option<Thread>>> = Mutex::new(Cell::new(None));
 
 unsafe extern "C" {
@@ -45,15 +52,15 @@ unsafe extern "C" {
 }
 
 fn header(index: usize, value: u32) {
-    HEPHA_KERNEL_WITNESS[index].store(value, SeqCst);
+    HEPHA_EXECUTION_WITNESS[index].store(value, SeqCst);
 }
 
 fn put(round: u32, index: usize, value: u32) {
-    HEPHA_KERNEL_WITNESS[HEADER + round as usize * FIELDS + index].store(value, SeqCst);
+    HEPHA_EXECUTION_WITNESS[HEADER + round as usize * FIELDS + index].store(value, SeqCst);
 }
 
 fn elapsed(round: u32) -> u32 {
-    let begin = HEPHA_KERNEL_WITNESS[HEADER + round as usize * FIELDS + 3].load(SeqCst);
+    let begin = HEPHA_EXECUTION_WITNESS[HEADER + round as usize * FIELDS + 3].load(SeqCst);
     DWT::cycle_count().wrapping_sub(begin)
 }
 
@@ -63,29 +70,33 @@ fn infer_native(stage: u32, seed: u32) -> u32 {
 
 extern "C" fn inference() -> ! {
     let sender = interrupt::free(|cs| SENDER.borrow(cs).get()).expect("sender thread registered");
-    #[cfg(meldrt_wamr)]
-    let mut runtime = wasm::Runtime::take().expect("initialize WAMR");
-    #[cfg(meldrt_wamr)]
+    #[cfg(hepha_wasm)]
+    let mut runtime = {
+        assert!(!GUEST_STORAGE_TAKEN.swap(true, SeqCst));
+        // This inference thread takes the workspace once and keeps it until reset.
+        Runtime::new(unsafe { &mut *(&raw mut GUEST_STORAGE) })
+    };
+    #[cfg(hepha_wasm)]
     let mut guest = {
         let checks = wasm_checks::run(&mut runtime);
         header(5, checks);
         assert_eq!(checks, wasm_checks::PASSED);
         runtime.load(wasm_checks::MODEL).expect("load the inference guest")
     };
-    #[cfg(meldrt_wamr)]
+    #[cfg(hepha_wasm)]
     let mut infer = |mode, stage, seed| {
         if mode >= 2 {
             let (name, fuel) = if stage == 0 {
-                (c"classify", wasm_checks::FIRST_FUEL)
+                ("classify", wasm_checks::FIRST_FUEL)
             } else {
-                (c"refine", wasm_checks::REFINE_FUEL)
+                ("refine", wasm_checks::REFINE_FUEL)
             };
             guest.call(name, &[seed], fuel).expect("invoke the inference guest")
         } else {
             infer_native(stage, seed)
         }
     };
-    #[cfg(not(meldrt_wamr))]
+    #[cfg(not(hepha_wasm))]
     let infer = |_, stage, seed| infer_native(stage, seed);
     assert!(FINISHED.give()); // Initialization and isolation checks precede timing.
     loop {
@@ -97,8 +108,9 @@ extern "C" fn inference() -> ! {
         let first = infer(mode, 0, seed);
         let follow_up = first & 0x7fff_ffff < 2000;
         put(round, 9, first);
-        put(round, 5, elapsed(round));
-        let handoff = mode % 2 == 1 && follow_up && kernel::handoff(sender);
+        let checkpoint = elapsed(round);
+        put(round, 5, checkpoint);
+        let handoff = mode % 2 == 1 && follow_up && meldrt_checkpoint(round, sender, mode, checkpoint);
         if follow_up {
             put(round, 10, infer(mode, 1, seed));
         }
@@ -106,6 +118,36 @@ extern "C" fn inference() -> ! {
         put(round, 6, elapsed(round));
         assert!(FINISHED.give());
     }
+}
+
+fn meldrt_checkpoint(round: u32, sender: Thread, mode: u32, sampled: u32) -> bool {
+    use kernel::meldrt::{Job, ReadyPair};
+
+    let now_us = sampled / 84;
+    let first_us = (sampled - HEPHA_EXECUTION_WITNESS[
+        HEADER + round as usize * FIELDS + 4
+    ].load(SeqCst)).div_ceil(84);
+    // Refinement invokes the same classifier 64 times. The wire task sends a
+    // single blocking frame, so its transmission occupies the CPU.
+    let remaining_us = first_us * 64;
+    let (peer_due, report_due) = if mode < 2 { (1000, 6000) } else { (10000, 1500000) };
+    let state = ReadyPair {
+        report: Job { cpu_us: remaining_us, serial_us: 0, deadline_us: report_due },
+        peer: Job { cpu_us: 800, serial_us: 0, deadline_us: peer_due },
+        now_us,
+        serial_ready_us: now_us,
+        frame_us: 0,
+        prefer_peer_on_tie: 0,
+        observed_cpu_us: 0,
+        report_invocations: 1,
+        peer_invocations: 1,
+        background_us: 0,
+        reserve_margin_us: 0,
+    };
+    put(round, 11, remaining_us);
+    put(round, 12, peer_due);
+    put(round, 13, report_due);
+    kernel::inference_checkpoint(sender, state, 0)
 }
 
 extern "C" fn sender() -> ! {
@@ -203,17 +245,4 @@ fn start() -> ! {
     tick.enable_counter();
     kernel::spawn(supervisor, 3072, 4).expect("supervisor thread slot");
     kernel::start();
-}
-
-// WAMR's native-stack check is evaluated only by the inference task.
-#[cfg(meldrt_wamr)]
-#[unsafe(no_mangle)]
-extern "C" fn meldrt_wamr_stack_bottom() -> usize {
-    kernel::current_stack_bottom()
-}
-
-#[cfg(meldrt_wamr)]
-#[unsafe(no_mangle)]
-extern "C" fn meldrt_wamr_tick_ms() -> u32 {
-    kernel::uptime_ticks()
 }
