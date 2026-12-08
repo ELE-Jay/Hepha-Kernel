@@ -2,15 +2,16 @@
 
 Hepha is a single-core Rust RTOS for STM32F407. The kernel provides preemptive
 priority scheduling, round-robin dispatch among equal priorities, counting
-semaphores, timed waits, and Cortex-M4F context switches. Threads have fixed
-stacks in CCM.
+semaphores, mailboxes, task notifications, timed waits, and Cortex-M4F
+context switches. Threads have fixed stacks in CCM.
 
 Hepha incorporates MeldRT's CPU and communication scheduling policy.
 The inference task reports the observed cost of its first stage and whether
 the result requires refinement. The kernel checks the projected CPU and UART
 completion times against the workload's deadlines, then considers a bounded
 handoff to the ready sender. The sender's dispatch still goes through the
-kernel's priority checks. [MeldRT integration](docs/meldrt-integration.md)
+kernel's priority checks. The UART task also uses MeldRT's record-stream
+policy for queued frames. [MeldRT integration](docs/meldrt-integration.md)
 
 ## Wasm execution
 
@@ -70,7 +71,7 @@ python3 tools/capture.py --build build/board --output runs/f407 \
 python3 tools/capture.py --replay --build build/board --output runs/f407
 ```
 
-Each reset checks native kernel behavior and Wasm admission, isolation, and
-recovery. The workload tests native and Wasm inference with both fixed-priority
-dispatch and MeldRT. See the [Rust model board results](results/stm32f407-rust-model.md)
-and the [earlier Wasm interpreter results](results/stm32f407-rust-wasm.md).
+Each reset checks native kernel behavior, UART arbitration, and Wasm admission,
+isolation, and recovery. The workload tests native and Wasm inference with both fixed-priority
+dispatch and MeldRT. See the [MeldRT integration results](results/stm32f407-meldrt-integration.md)
+and the [earlier Rust model results](results/stm32f407-rust-model.md).

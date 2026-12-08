@@ -3,12 +3,14 @@
 use alloc::boxed::Box;
 use core::arch::global_asm;
 use core::sync::atomic::{AtomicU32, Ordering::SeqCst};
-use hepha_kernel::{self as kernel, Semaphore};
+use hepha_kernel::{self as kernel, Mailbox, NotifyError, Semaphore};
 
 static TIMEOUT: Semaphore = Semaphore::new(0, 1);
 static START: Semaphore = Semaphore::new(0, 1);
 static STARTED: Semaphore = Semaphore::new(0, 1);
 static FINISHED: Semaphore = Semaphore::new(0, 1);
+static INPUT: Mailbox = Mailbox::new();
+static OUTPUT: Mailbox = Mailbox::new();
 static PHASE: AtomicU32 = AtomicU32::new(0);
 
 const PROBE_FP: u32 = 1.0f32.to_bits();
@@ -35,7 +37,7 @@ pub fn run() {
     assert!(!TIMEOUT.try_take());
     super::header(7, 3);
 
-    kernel::spawn(worker, 1536, 20).expect("probe thread slot");
+    let worker = kernel::spawn(worker, 1536, 20).expect("probe thread slot");
     assert!(START.give());
     assert!(STARTED.take_for(10));
     super::header(7, 7);
@@ -46,6 +48,33 @@ pub fn run() {
         SUPERVISOR_FP,
     );
     super::header(7, 31);
+
+    for value in 0..8 {
+        assert!(INPUT.send(value));
+    }
+    assert!(!INPUT.send(8));
+    for value in 0..8 {
+        assert_eq!(INPUT.receive(), value);
+    }
+
+    let current = kernel::current_thread().unwrap();
+    kernel::notify(current).unwrap();
+    kernel::notify(current).unwrap();
+    kernel::take_notification();
+    kernel::take_notification();
+
+    // Let the worker block on its notification. It must run at priority 3
+    // before this priority 4 supervisor continues.
+    kernel::sleep(2);
+    assert_eq!(PHASE.load(SeqCst), 2);
+    kernel::notify_at_priority(worker, 3).unwrap();
+    assert_eq!(PHASE.load(SeqCst), 3);
+
+    assert!(INPUT.send(0x1234_5678));
+    assert_eq!(OUTPUT.receive(), 0x1234_5678);
+    super::header(7, 63);
+    assert_eq!(kernel::notify(worker), Err(NotifyError::InvalidThread));
+    super::header(7, 127);
 }
 
 extern "C" fn worker() -> ! {
@@ -53,9 +82,11 @@ extern "C" fn worker() -> ! {
     assert!(STARTED.give());
     assert_eq!(unsafe { hepha_test_fp(PROBE_FP, spin_until_preempted) }, PROBE_FP);
     assert!(FINISHED.give());
-    loop {
-        START.take();
-    }
+    kernel::take_notification();
+    PHASE.store(3, SeqCst);
+    let value = INPUT.receive();
+    assert!(OUTPUT.send(value));
+    kernel::finish_current();
 }
 
 extern "C" fn spin_until_preempted() {

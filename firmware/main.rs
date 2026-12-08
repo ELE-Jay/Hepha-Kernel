@@ -8,18 +8,19 @@ use core::panic::PanicInfo;
 use core::sync::atomic::{AtomicU32, Ordering::SeqCst};
 use cortex_m::{asm, interrupt::{self, Mutex}, peripheral::{DWT, scb::SystemHandler, syst::SystClkSource}};
 use cortex_m_rt::{entry, exception, ExceptionFrame};
-use hepha_kernel::{self as kernel, Semaphore, Thread};
+use hepha_kernel::{self as kernel, Mailbox, Thread};
 use stm32f4xx_hal::{pac, prelude::*, serial::{Serial, Tx, config::Config}};
 
 mod allocator;
 mod kernel_checks;
 mod model;
+mod wire;
 #[cfg(hepha_wasm)]
 use hepha_kernel::wasm::{Runtime, Workspace};
 #[cfg(hepha_wasm)]
 mod wasm_checks;
 
-const MAGIC: u32 = 0x48455034;
+const MAGIC: u32 = 0x48455035;
 const DONE: u32 = 0x444f4e45;
 const HEADER: usize = 8;
 const FIELDS: usize = 14;
@@ -29,15 +30,14 @@ const RECORDS: usize = (SEEDS * MODES) as usize;
 
 #[used]
 #[unsafe(no_mangle)]
-static HEPHA_EXECUTION_WITNESS: [AtomicU32; HEADER + RECORDS * FIELDS] =
+static HEPHA_MELDRT_WITNESS: [AtomicU32; HEADER + RECORDS * FIELDS] =
     [const { AtomicU32::new(0) }; HEADER + RECORDS * FIELDS];
 
-static ROUND: AtomicU32 = AtomicU32::new(0);
 static TX: Mutex<RefCell<Option<Tx<pac::USART2, u8>>>> = Mutex::new(RefCell::new(None));
 
-static INFER: Semaphore = Semaphore::new(0, 1);
-static SEND: Semaphore = Semaphore::new(0, 1);
-static FINISHED: Semaphore = Semaphore::new(0, 2);
+static INFER: Mailbox = Mailbox::new();
+static SEND: Mailbox = Mailbox::new();
+static SUPERVISOR: Mutex<Cell<Option<Thread>>> = Mutex::new(Cell::new(None));
 
 #[cfg(hepha_wasm)]
 static mut GUEST_STORAGE: Workspace = Workspace::new();
@@ -48,15 +48,15 @@ static GUEST_STORAGE_TAKEN: core::sync::atomic::AtomicBool =
 static SENDER: Mutex<Cell<Option<Thread>>> = Mutex::new(Cell::new(None));
 
 fn header(index: usize, value: u32) {
-    HEPHA_EXECUTION_WITNESS[index].store(value, SeqCst);
+    HEPHA_MELDRT_WITNESS[index].store(value, SeqCst);
 }
 
 fn put(round: u32, index: usize, value: u32) {
-    HEPHA_EXECUTION_WITNESS[HEADER + round as usize * FIELDS + index].store(value, SeqCst);
+    HEPHA_MELDRT_WITNESS[HEADER + round as usize * FIELDS + index].store(value, SeqCst);
 }
 
 fn elapsed(round: u32) -> u32 {
-    let begin = HEPHA_EXECUTION_WITNESS[HEADER + round as usize * FIELDS + 3].load(SeqCst);
+    let begin = HEPHA_MELDRT_WITNESS[HEADER + round as usize * FIELDS + 3].load(SeqCst);
     DWT::cycle_count().wrapping_sub(begin)
 }
 
@@ -64,7 +64,12 @@ fn infer_native(stage: u32, seed: u32) -> u32 {
     if stage == 0 { model::classify(seed) } else { model::refine(seed) }
 }
 
+fn supervisor_thread() -> Thread {
+    interrupt::free(|cs| SUPERVISOR.borrow(cs).get()).expect("supervisor thread registered")
+}
+
 extern "C" fn inference() -> ! {
+    let supervisor = supervisor_thread();
     let sender = interrupt::free(|cs| SENDER.borrow(cs).get()).expect("sender thread registered");
     #[cfg(hepha_wasm)]
     let mut runtime = {
@@ -94,10 +99,9 @@ extern "C" fn inference() -> ! {
     };
     #[cfg(not(hepha_wasm))]
     let infer = |_, stage, seed| infer_native(stage, seed);
-    assert!(FINISHED.give()); // Initialization and isolation checks precede timing.
+    kernel::notify(supervisor).unwrap(); // Initialization precedes timing.
     loop {
-        INFER.take();
-        let round = ROUND.load(SeqCst);
+        let round = INFER.receive();
         let mode = round / SEEDS;
         let seed = round % SEEDS + 1;
         put(round, 4, elapsed(round));
@@ -112,21 +116,25 @@ extern "C" fn inference() -> ! {
         }
         put(round, 2, u32::from(handoff));
         put(round, 6, elapsed(round));
-        assert!(FINISHED.give());
+        kernel::notify(supervisor).unwrap();
     }
+}
+
+fn deadlines(mode: u32) -> (u32, u32) {
+    if mode < 2 { (1000, 6000) } else { (10000, 1500000) }
 }
 
 fn meldrt_checkpoint(round: u32, sender: Thread, mode: u32, sampled: u32) -> bool {
     use kernel::meldrt::{Job, ReadyPair};
 
     let now_us = sampled / 84;
-    let first_us = (sampled - HEPHA_EXECUTION_WITNESS[
+    let first_us = (sampled - HEPHA_MELDRT_WITNESS[
         HEADER + round as usize * FIELDS + 4
     ].load(SeqCst)).div_ceil(84);
     // Refinement invokes the same classifier 64 times. The wire task sends a
     // single blocking frame, so its transmission occupies the CPU.
     let remaining_us = first_us * 64;
-    let (peer_due, report_due) = if mode < 2 { (1000, 6000) } else { (10000, 1500000) };
+    let (peer_due, report_due) = deadlines(mode);
     let state = ReadyPair {
         report: Job { cpu_us: remaining_us, serial_us: 0, deadline_us: report_due },
         peer: Job { cpu_us: 800, serial_us: 0, deadline_us: peer_due },
@@ -147,38 +155,42 @@ fn meldrt_checkpoint(round: u32, sender: Thread, mode: u32, sampled: u32) -> boo
 }
 
 extern "C" fn sender() -> ! {
+    let supervisor = supervisor_thread();
     let mut uart = interrupt::free(|cs| TX.borrow(cs).borrow_mut().take()).expect("configured UART");
+    wire::verify_arbitration(&mut uart);
+    header(7, 255);
+    kernel::notify(supervisor).unwrap();
     loop {
-        SEND.take();
-        let round = ROUND.load(SeqCst);
+        let round = SEND.receive();
         put(round, 7, elapsed(round));
-        let frame = [0xa5, 0x5a, round as u8, (round as u8) ^ 0xff, 1, 2, 3, 4];
-        for byte in frame {
-            uart.bwrite_all(&[byte]).unwrap();
-        }
-        uart.bflush().unwrap(); // Include the final stop bit.
+        let bytes = [0xa5, 0x5a, round as u8, (round as u8) ^ 0xff, 1, 2, 3, 4];
+        let (due_us, _) = deadlines(round / SEEDS);
+        let mut pending = [Some(wire::Record { bytes: &bytes, due_us, ticket: round })];
+        let release = HEPHA_MELDRT_WITNESS[HEADER + round as usize * FIELDS + 3].load(SeqCst);
+        wire::transmit_next(&mut uart, &mut pending, release, 0).expect("round UART record");
         put(round, 8, elapsed(round));
-        assert!(FINISHED.give());
+        kernel::notify(supervisor).unwrap();
     }
 }
 
 extern "C" fn supervisor() -> ! {
     kernel_checks::run();
+    interrupt::free(|cs| SUPERVISOR.borrow(cs).set(kernel::current_thread()));
     let sender = kernel::spawn(sender, 2048, 13).expect("UART thread slot");
     interrupt::free(|cs| SENDER.borrow(cs).set(Some(sender)));
     kernel::spawn(inference, 8192, 12).expect("inference thread slot");
-    FINISHED.take();
+    kernel::take_notification();
+    kernel::take_notification();
     for round in 0..RECORDS as u32 {
-        ROUND.store(round, SeqCst);
         put(round, 0, round / SEEDS);
         put(round, 1, round % SEEDS + 1);
         interrupt::free(|_| {
             put(round, 3, DWT::cycle_count());
-            assert!(INFER.give());
-            assert!(SEND.give());
+            assert!(INFER.send(round));
+            assert!(SEND.send(round));
         });
-        FINISHED.take();
-        FINISHED.take();
+        kernel::take_notification();
+        kernel::take_notification();
         header(4, round + 1);
     }
     header(1, DONE);
@@ -229,7 +241,7 @@ fn start() -> ! {
         cp.SCB.set_priority(SystemHandler::SysTick, 0x80);
     }
     let pins = dp.GPIOA.split();
-    let cfg = Config::default().baudrate(115_200.bps());
+    let cfg = Config::default().baudrate(wire::BAUD.bps());
     let uart = Serial::tx(dp.USART2, pins.pa2, cfg, &clocks).unwrap();
     interrupt::free(|cs| TX.borrow(cs).borrow_mut().replace(uart));
     allocator::init_heap();

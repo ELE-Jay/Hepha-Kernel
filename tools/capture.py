@@ -20,10 +20,11 @@ MELDRT_MODES = ("native-fixed", "native-meldrt", "wasm-fixed", "wasm-meldrt")
 CLOCK_HZ = 84_000_000
 MASK32 = (1 << 32) - 1
 WITNESS_VERSIONS = {"MELDRT_WITNESS": 1, "HEPHA_WITNESS": 2,
-                    "HEPHA_KERNEL_WITNESS": 3, "HEPHA_EXECUTION_WITNESS": 4}
-WITNESS_MAGIC = {1: 0x4d525431, 2: 0x48455032, 3: 0x48455033, 4: 0x48455034}
-ISOLATION_MASK = {1: 0xff, 2: 0xfff, 3: 0xfff, 4: 0xfff}
-KERNEL_MASK = {1: 0, 2: 3, 3: 0x1f, 4: 0x1f}
+                    "HEPHA_KERNEL_WITNESS": 3, "HEPHA_EXECUTION_WITNESS": 4,
+                    "HEPHA_MELDRT_WITNESS": 5}
+WITNESS_MAGIC = {1: 0x4d525431, 2: 0x48455032, 3: 0x48455033, 4: 0x48455034, 5: 0x48455035}
+ISOLATION_MASK = {1: 0xff, 2: 0xfff, 3: 0xfff, 4: 0xfff, 5: 0xfff}
+KERNEL_MASK = {1: 0, 2: 3, 3: 0x1f, 4: 0x1f, 5: 0xff}
 
 
 def classify(seed):

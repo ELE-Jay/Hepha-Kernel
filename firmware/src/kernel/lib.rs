@@ -5,12 +5,13 @@
 extern crate alloc;
 
 mod arch;
+mod ipc;
 pub mod meldrt;
 mod scheduler;
 #[path = "../wasm/mod.rs"]
 pub mod wasm;
 
-use core::cell::{Cell, RefCell};
+use core::cell::RefCell;
 use cortex_m::{
     asm,
     interrupt::{self, CriticalSection, Mutex},
@@ -19,7 +20,8 @@ use cortex_m::{
 };
 
 pub use arch::Entry;
-pub use scheduler::Thread;
+pub use ipc::{Mailbox, Semaphore, notify, notify_at_priority, take_notification};
+pub use scheduler::{NotifyError, Thread};
 use scheduler::{IDLE_PRIORITY, Scheduler};
 
 static SCHEDULER: Mutex<RefCell<Scheduler>> = Mutex::new(RefCell::new(Scheduler::new()));
@@ -136,76 +138,24 @@ pub fn inference_checkpoint(recipient: Thread, state: meldrt::ReadyPair, release
         && handoff(recipient)
 }
 
-/// A fixed-capacity counting semaphore. A release is safe from a board ISR.
-pub struct Semaphore {
-    count: Mutex<Cell<u32>>,
-    max: u32,
+pub fn current_thread() -> Option<Thread> {
+    if SCB::vect_active() == VectActive::ThreadMode {
+        locked(|scheduler, _| scheduler.running())
+    } else {
+        None
+    }
 }
 
-impl Semaphore {
-    pub const fn new(initial: u32, max: u32) -> Self {
-        assert!(max > 0 && initial <= max);
-        Self { count: Mutex::new(Cell::new(initial)), max }
-    }
-
-    fn id(&self) -> usize {
-        self as *const Self as usize
-    }
-
-    fn take_token(&self, cs: &CriticalSection) -> bool {
-        let count = self.count.borrow(cs);
-        if count.get() == 0 {
-            return false;
-        }
-        count.set(count.get() - 1);
-        true
-    }
-
-    pub fn try_take(&self) -> bool {
-        interrupt::free(|cs| self.take_token(cs))
-    }
-
-    pub fn take(&'static self) {
-        assert!(self.wait(None));
-    }
-
-    /// Try to acquire a token within a bounded number of ticks.
-    pub fn take_for(&'static self, ticks: u32) -> bool {
-        assert!(ticks <= i32::MAX as u32);
-        if ticks == 0 {
-            return self.try_take();
-        }
-        self.wait(Some(ticks))
-    }
-
-    fn wait(&'static self, timeout: Option<u32>) -> bool {
-        require_task();
-        let waiter = locked(|scheduler, cs| {
-            if self.take_token(cs) {
-                return None;
-            }
-            let thread = scheduler.wait(self.id(), timeout);
-            arch::request_switch();
-            Some(thread)
-        });
-        asm::isb();
-        waiter.is_none_or(|thread| locked(|scheduler, _| scheduler.notified(thread)))
-    }
-
-    /// Wake the highest-priority waiter, or add a queued token if space allows.
-    pub fn give(&self) -> bool {
-        locked(|scheduler, cs| {
-            if scheduler.notify(self.id()) {
-                request_if_needed(scheduler);
-                return true;
-            }
-            let count = self.count.borrow(cs);
-            if count.get() == self.max {
-                return false;
-            }
-            count.set(count.get() + 1);
-            true
-        })
+/// End the calling task. The fixed stack stays reserved until reset.
+pub fn finish_current() -> ! {
+    require_task();
+    locked(|scheduler, _| {
+        scheduler.finish();
+        arch::request_switch();
+    });
+    asm::isb();
+    loop {
+        asm::wfi();
     }
 }
 

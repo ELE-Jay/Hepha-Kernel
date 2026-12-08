@@ -6,15 +6,31 @@ const HANDOFF_TICKS: u8 = 2;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Thread(usize);
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NotifyError {
+    InvalidThread,
+    Full,
+    NotWaiting,
+    InvalidPriority,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Channel {
+    Semaphore(usize),
+    Mailbox(usize),
+    Notification,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum State {
     Empty,
     Ready,
     Sleeping(u32),
     Waiting {
-        semaphore: usize,
+        channel: Channel,
         deadline: Option<u32>,
     },
+    Finished,
 }
 
 #[derive(Clone, Copy)]
@@ -25,7 +41,8 @@ struct Task {
     stack_top: usize,
     priority: u8,
     order: u64,
-    notified: bool,
+    delivery: Option<u32>,
+    notifications: u8,
 }
 
 impl Task {
@@ -36,7 +53,8 @@ impl Task {
         stack_top: 0,
         priority: IDLE_PRIORITY,
         order: 0,
-        notified: false,
+        delivery: None,
+        notifications: 0,
     };
 
     fn rank(self) -> (u8, u64) {
@@ -90,7 +108,8 @@ impl Scheduler {
             stack_top: top,
             priority,
             order,
-            notified: false,
+            delivery: None,
+            notifications: 0,
         };
     }
 
@@ -147,7 +166,7 @@ impl Scheduler {
         let task = &mut self.tasks[thread.0];
         task.state = state;
         task.order = order;
-        task.notified = false;
+        task.delivery = None;
         thread
     }
 
@@ -155,37 +174,73 @@ impl Scheduler {
         self.park(State::Sleeping(self.tick.wrapping_add(ticks)));
     }
 
-    pub(crate) fn wait(&mut self, semaphore: usize, ticks: Option<u32>) -> Thread {
+    pub(crate) fn wait(&mut self, channel: Channel, ticks: Option<u32>) -> Thread {
         self.park(State::Waiting {
-            semaphore,
+            channel,
             deadline: ticks.map(|ticks| self.tick.wrapping_add(ticks)),
         })
     }
 
-    pub(crate) fn notified(&self, thread: Thread) -> bool {
+    pub(crate) fn delivery(&mut self, thread: Thread) -> Option<u32> {
         assert_eq!(self.running, Some(thread));
-        self.tasks[thread.0].notified
+        self.tasks[thread.0].delivery.take()
     }
 
-    pub(crate) fn notify(&mut self, semaphore: usize) -> bool {
+    pub(crate) fn deliver(&mut self, channel: Channel, value: u32) -> bool {
         let waiter = self.tasks.iter().enumerate()
-            .filter(|(_, task)| matches!(task.state, State::Waiting { semaphore: gate, .. } if gate == semaphore))
+            .filter(|(_, task)| matches!(task.state, State::Waiting { channel: waiting, .. } if waiting == channel))
             .min_by_key(|(_, task)| task.rank())
             .map(|(index, _)| index);
         if let Some(index) = waiter {
-            self.make_ready(index, true);
+            self.make_ready(index, Some(value));
             true
         } else {
             false
         }
     }
 
-    fn make_ready(&mut self, index: usize, notified: bool) {
+    pub(crate) fn take_notification(&mut self) -> Option<Thread> {
+        let running = self.running.expect("thread context required");
+        let task = &mut self.tasks[running.0];
+        if task.notifications > 0 {
+            task.notifications -= 1;
+            return None;
+        }
+        Some(self.wait(Channel::Notification, None))
+    }
+
+    pub(crate) fn notify_thread(&mut self, thread: Thread, priority: Option<u8>) -> Result<(), NotifyError> {
+        let task = &mut self.tasks[thread.0];
+        if matches!(task.state, State::Empty | State::Finished) || task.priority == IDLE_PRIORITY {
+            return Err(NotifyError::InvalidThread);
+        }
+        if matches!(task.state, State::Waiting { channel: Channel::Notification, .. }) {
+            if let Some(priority) = priority {
+                if priority == IDLE_PRIORITY {
+                    return Err(NotifyError::InvalidPriority);
+                }
+                task.priority = priority;
+            }
+            self.make_ready(thread.0, Some(0));
+        } else if priority.is_some() {
+            return Err(NotifyError::NotWaiting);
+        } else {
+            task.notifications = task.notifications.checked_add(1).ok_or(NotifyError::Full)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn finish(&mut self) {
+        let thread = self.park(State::Finished);
+        self.tasks[thread.0].notifications = 0;
+    }
+
+    fn make_ready(&mut self, index: usize, delivery: Option<u32>) {
         let order = self.next_order();
         let task = &mut self.tasks[index];
         task.state = State::Ready;
         task.order = order;
-        task.notified = notified;
+        task.delivery = delivery;
     }
 
     fn end_handoff(&mut self, thread: Thread) {
@@ -223,7 +278,7 @@ impl Scheduler {
                 _ => None,
             };
             if deadline.is_some_and(|at| self.tick.wrapping_sub(at) as i32 >= 0) {
-                self.make_ready(index, false);
+                self.make_ready(index, None);
             }
         }
         // A higher-priority thread may preempt the recipient. Charge only
@@ -270,16 +325,16 @@ mod tests {
         let low = task(&mut scheduler, 9);
         let idle = task(&mut scheduler, IDLE_PRIORITY);
         assert_eq!(dispatch(&mut scheduler), low);
-        scheduler.wait(1, None);
+        scheduler.wait(Channel::Semaphore(1), None);
         assert_eq!(dispatch(&mut scheduler), idle);
         let high = task(&mut scheduler, 1);
         assert_eq!(dispatch(&mut scheduler), high);
-        scheduler.wait(1, None);
+        scheduler.wait(Channel::Semaphore(1), None);
         assert_eq!(dispatch(&mut scheduler), idle);
-        assert!(scheduler.notify(1));
+        assert!(scheduler.deliver(Channel::Semaphore(1), 0));
         assert_eq!(dispatch(&mut scheduler), high);
-        assert!(scheduler.notified(high));
-        assert!(scheduler.notify(1));
+        assert_eq!(scheduler.delivery(high), Some(0));
+        assert!(scheduler.deliver(Channel::Semaphore(1), 0));
     }
 
     #[test]
@@ -289,7 +344,7 @@ mod tests {
         let high = task(&mut scheduler, 1);
         let idle = task(&mut scheduler, IDLE_PRIORITY);
         assert_eq!(dispatch(&mut scheduler), high);
-        scheduler.wait(1, Some(3));
+        scheduler.wait(Channel::Semaphore(1), Some(3));
         assert_eq!(dispatch(&mut scheduler), idle);
         scheduler.advance_tick();
         scheduler.advance_tick();
@@ -297,8 +352,8 @@ mod tests {
         scheduler.advance_tick();
         assert!(scheduler.needs_switch());
         assert_eq!(dispatch(&mut scheduler), high);
-        assert!(!scheduler.notified(high));
-        assert!(!scheduler.notify(1));
+        assert_eq!(scheduler.delivery(high), None);
+        assert!(!scheduler.deliver(Channel::Semaphore(1), 0));
     }
 
     #[test]
@@ -329,4 +384,52 @@ mod tests {
         }
         assert_eq!(dispatch(&mut scheduler), donor);
     }
+
+    #[test]
+    fn mailbox_value_is_delivered_only_to_its_highest_priority_receiver() {
+        let mut scheduler = Scheduler::new();
+        let high = task(&mut scheduler, 1);
+        let low = task(&mut scheduler, 2);
+        let idle = task(&mut scheduler, IDLE_PRIORITY);
+        let mailbox = Channel::Mailbox(7);
+        assert_eq!(dispatch(&mut scheduler), high);
+        scheduler.wait(mailbox, None);
+        assert_eq!(dispatch(&mut scheduler), low);
+        scheduler.wait(mailbox, None);
+        assert_eq!(dispatch(&mut scheduler), idle);
+        assert!(!scheduler.deliver(Channel::Semaphore(7), 88));
+        assert!(scheduler.deliver(mailbox, 0));
+        assert_eq!(dispatch(&mut scheduler), high);
+        assert_eq!(scheduler.delivery(high), Some(0));
+        assert_eq!(scheduler.delivery(high), None);
+        assert!(scheduler.deliver(mailbox, 42));
+        scheduler.finish();
+        assert_eq!(dispatch(&mut scheduler), low);
+        assert_eq!(scheduler.delivery(low), Some(42));
+        assert_eq!(scheduler.notify_thread(high, None), Err(NotifyError::InvalidThread));
+    }
+
+    #[test]
+    fn queued_notifications_and_priority_change_follow_wait_state() {
+        let mut scheduler = Scheduler::new();
+        let high = task(&mut scheduler, 1);
+        let low = task(&mut scheduler, 2);
+        assert_eq!(dispatch(&mut scheduler), high);
+        assert_eq!(scheduler.notify_thread(high, Some(0)), Err(NotifyError::NotWaiting));
+        for _ in 0..u8::MAX {
+            scheduler.notify_thread(high, None).unwrap();
+        }
+        assert_eq!(scheduler.notify_thread(high, None), Err(NotifyError::Full));
+        for _ in 0..u8::MAX {
+            assert_eq!(scheduler.take_notification(), None);
+        }
+        assert_eq!(scheduler.take_notification(), Some(high));
+        assert_eq!(dispatch(&mut scheduler), low);
+        assert_eq!(scheduler.notify_thread(high, Some(IDLE_PRIORITY)), Err(NotifyError::InvalidPriority));
+        assert_eq!(scheduler.notify_thread(high, Some(0)), Ok(()));
+        assert_eq!(dispatch(&mut scheduler), high);
+        assert_eq!(scheduler.delivery(high), Some(0));
+        assert_eq!(scheduler.tasks[high.0].priority, 0);
+    }
+
 }
