@@ -1,0 +1,8 @@
+if(HEPHA_PIPELINE_BASELINE)
+  set(REPLAY_SOURCE "pipeline.c")
+else()
+  set(REPLAY_SOURCE "replay.c")
+endif()
+idf_component_register(SRCS "${REPLAY_SOURCE}" REQUIRES driver esp_timer esp_hw_support)
+add_prebuilt_library(hepha_replay_models "$ENV{HEPHA_REPLAY_LIBRARY}")
+target_link_libraries(${COMPONENT_LIB} PRIVATE hepha_replay_models)

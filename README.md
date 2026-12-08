@@ -1,20 +1,22 @@
 # Hepha Kernel
 
-Hepha is a single-core Rust RTOS for STM32F407 and classic ESP32. The kernel provides preemptive
+Hepha is a Rust RTOS for STM32F407 and classic ESP32. The kernel provides preemptive
 priority scheduling, round-robin dispatch among equal priorities, counting
 semaphores, mailboxes, task notifications, and timed waits on Cortex-M4F.
-The ESP32 port uses the same scheduler on PRO CPU with Xtensa context switches,
-task notifications and interrupt-driven UART. [ESP32 build and replay](firmware/esp32/README.md)
+The ESP32 port uses the same scheduler with Xtensa context switches,
+task notifications and interrupt-driven UART. The dual-core replay exercises
+separate affinity queues, per-core ticks and cross-core wakeups.
+[ESP32 build and replay](firmware/esp32/README.md)
 
-Hepha incorporates MeldRT's CPU and communication scheduling policy.
-The inference task reports the observed cost of its first stage and whether
-the result requires refinement. The kernel checks the projected CPU and UART
-completion times against the workload's deadlines, then considers a bounded
-handoff to the ready sender. The sender's dispatch still goes through the
-kernel's priority checks. On STM32F407, two inference streams can publish
-results independently to a shared DMA UART. The policy processes branch
-lookahead, timer releases, observed invocation progress, and queued frames.
-[MeldRT integration](docs/meldrt-integration.md)
+On STM32F407, Hepha's Rust kernel associates inference progress and deadlines
+with its own task state. At an engine boundary, it checks the ready peer and
+projects CPU and USART completion before offering a bounded handoff. The
+two-stage classifier measures this path with DMA and USART interrupts.
+The sensor replay uses the archived TensorFlow Lite Micro HAR and ASC
+models. An additional two-thread configuration reports real operator
+returns to the kernel under the same UART workload.
+[Kernel architecture](docs/HEPHA_RUST_ARCHITECTURE.md) ·
+[Experiment protocol](docs/EXPERIMENT_PROTOCOL.md)
 
 ## Wasm execution
 
@@ -84,3 +86,9 @@ Hepha also builds standalone visual and acoustic replays from the original
 MeldRT test inputs and model coefficients. The fixed graphs execute in Rust
 on the same kernel. The replay checks predictions against the archived
 NNoM and TensorFlow Lite Micro runs. [Prepare and verify the original fixtures](docs/meldrt-integration.md#original-tinyml-fixtures)
+
+Use `firmware/build.py --coordination` for the native stage-aware experiment.
+The default image above provides the earlier native and Wasm replay.
+The [research report](FINAL_PROGRESS_REPORT.md) and
+[OS and engine matrix](docs/OS_ENGINE_MATRIX.md) document the shared-input
+RTOS comparisons, dual-core and serial replays, and task isolation measurements.

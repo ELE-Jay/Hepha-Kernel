@@ -1,4 +1,4 @@
-"""Capture or replay Hepha's single-PRO-CPU ESP32 firmware."""
+"""Capture or replay Hepha and FreeRTOS ESP32 firmware."""
 
 import argparse
 import fcntl
@@ -9,6 +9,7 @@ from pathlib import Path
 import re
 import shutil
 import signal
+from statistics import median
 import subprocess
 import sys
 import tempfile
@@ -72,7 +73,12 @@ def backup_flash(args, original):
     return checksum
 
 
-def capture(port, output):
+def command_frame(trial):
+    threshold = 24 if trial % 2 == 0 else 40
+    return f"RX{trial}{threshold}!\r\n".encode()
+
+
+def capture(port, output, pipeline_rx=False):
     import serial
 
     device = serial.Serial(port=None, baudrate=115200, timeout=0.10)
@@ -87,10 +93,16 @@ def capture(port, output):
         device.rts = False
         deadline = time.monotonic() + 18
         end = b""
+        requests = 0
         with output.open("xb") as file:
             while time.monotonic() < deadline:
-                block = device.read(1024)
+                block = device.readline() if pipeline_rx else device.read(1024)
                 file.write(block)
+                if pipeline_rx and block.startswith(PREFIX + b"REQUEST "):
+                    trial = int(block[len(PREFIX) + 8:].strip())
+                    require(trial == requests < 8, "Unregistered serial input request")
+                    device.write(command_frame(trial))
+                    requests += 1
                 end = (end + block)[-2048:]
                 if PREFIX + b"DONE " in end or PREFIX + b"FAIL" in end:
                     break
@@ -181,6 +193,148 @@ def verify_tinyml(path, expected):
     return rows
 
 
+def verify_smp(path, expected, freertos=False):
+    events, rows = [], []
+    frames, header, footer = [], None, None
+    for line in path.read_bytes().splitlines():
+        prefix = b"FREERTOS " if freertos else b"SMP "
+        if line.startswith(PREFIX + prefix):
+            require(header is None, "Multiple ESP32 startup receipts")
+            header = tuple(map(int, line[len(PREFIX) + len(prefix):].split()))
+        elif line.startswith(PREFIX + b"PAIR "):
+            rows.append(tuple(map(int, line[len(PREFIX) + 5:].split())))
+        elif line.startswith(PREFIX + b"SWITCH "):
+            events.append(tuple(map(int, line[len(PREFIX) + 7:].split())))
+        elif line.startswith(PREFIX + b"DONE "):
+            footer = line[len(PREFIX):]
+        elif line.startswith(b"SM") and line.endswith(b"TX!"):
+            frames.append(line)
+        elif line.startswith(PREFIX + b"FAIL"):
+            raise ValueError(line.decode(errors="replace"))
+    if freertos:
+        require(header == (240_000_000, 1000, 8), "FreeRTOS startup configuration differs")
+    else:
+        require(header and header[:2] == (240_000_000, 1000)
+                and header[2] > 0 and header[3] > 0 and header[4:] == (len(events), 0),
+                "Dual-core tick, cross-core wakeup or trace header differs")
+    require(footer == b"DONE 8" and len(rows) == 8 and len(frames) == 8, "Truncated SMP replay")
+    require(all(core in (0, 1) and kind in (1, 2) and 0 <= task < 8
+                for _, core, kind, task in events)
+            and all(a[0] <= b[0] for a, b in zip(events, events[1:])), "Invalid native switch trace")
+    schedules = {core: [(t, slot) for t, c, kind, slot in events if c == core and kind == 1]
+                 for core in (0, 1)}
+    models = list(expected.values())
+    results = []
+    for i, row in enumerate(rows):
+        (trial, origin, core, vs, ve, vl, vd, vm, ss, se, sl, sd, sm, ts, tc) = row[:15]
+        require(trial == i and core == (i ^ (i // 2)) & 1
+                and frames[i] == f"SM{i}TX!".encode(), "SMP trial identity or physical UART differs")
+        require((vl, vd, vm) == models[0][i // 2] and (sl, sd, sm) == models[1][i // 2],
+                "SMP model output differs from the frozen engine oracle")
+        require(origin <= min(vs, ss, ts) and vs < ve and ss < se and tc-ts >= 670,
+                "Invalid shared timer or UART completion")
+
+        def occupied(which, thread, start, finish):
+            schedule = schedules[which]
+            return [(max(t, start), min(end, finish))
+                    for (t, task), (end, _) in zip(schedule, schedule[1:] + [(finish, None)])
+                    if task == thread and t < finish and start < end]
+
+        if freertos:
+            require(row[15:] == (0, core), "FreeRTOS tasks ran outside the registered affinity")
+            overlap = None
+        else:
+            visual = occupied(0, 2, vs, ve)
+            sound = occupied(core, 0 if core else 3, ss, se)
+            overlap = sum(max(0, min(v1, a1)-max(v0, a0))
+                          for v0, v1 in visual for a0, a1 in sound)
+            require(visual and sound and ((overlap > 0) == bool(core)),
+                    "Trace did not show the registered affinity and overlap")
+        results.append(dict(trial=i, model_input=i//2, cores_for_workload=core + 1,
+                            start=origin, visual_start=vs, visual_end=ve,
+                            sound_start=ss, sound_end=se, tx_start=ts, wire_complete=tc,
+                            simultaneous_model_us=overlap, completion_us=max(ve, se, tc)-origin))
+    evidence = (dict(observation="model start/end, task core, and UART endpoint") if freertos
+                else dict(pro_ipis=header[2], app_ipis=header[3], switch_events=len(events),
+                          events=[list(e) for e in events]))
+    return results, evidence
+
+
+def verify_pipeline(path, expected, pipeline_rx=False, freertos=False):
+    header, footer = None, None
+    flows, trace, frames = [], [], []
+    receive = {}
+    startup = b"FREERTOS-FLOW " if freertos else b"PIPELINE "
+    for line in path.read_bytes().splitlines():
+        if line.startswith(PREFIX + startup):
+            require(header is None, "Duplicate pipeline startup record")
+            header = tuple(map(int, line[len(PREFIX) + len(startup):].split()))
+        elif line.startswith(PREFIX + b"FLOW "):
+            flows.append(tuple(map(int, line[len(PREFIX) + 5:].split())))
+        elif line.startswith(PREFIX + b"RX "):
+            trial, at = map(int, line[len(PREFIX) + 3:].split())
+            require(trial not in receive, "Duplicate UART receive evidence")
+            receive[trial] = at
+        elif line.startswith(PREFIX + b"SWITCH "):
+            trace.append(tuple(map(int, line[len(PREFIX) + 7:].split())))
+        elif line.startswith(PREFIX + b"DONE "):
+            footer = line[len(PREFIX):]
+        elif len(line) == 6 and line.startswith(b"P") and line.endswith(b"!"):
+            frames.append(line)
+        elif line.startswith(PREFIX + b"FAIL"):
+            raise ValueError(line.decode(errors="replace"))
+    if freertos:
+        valid_header = header == (240_000_000, 1000, 20) and not trace
+    else:
+        valid_header = (header and len(header) == 6 and header[:2] == (240_000_000, 1000)
+                        and min(header[2:4]) > 0 and header[4:] == (len(trace), 0))
+    require(valid_header and footer == b"DONE 20"
+            and len(flows) == len(frames) == 20, "Pipeline evidence is incomplete")
+    require(set(receive) == (set(range(8)) if pipeline_rx else set()), "Wrong number of UART RX commands")
+    expected_jobs = [(trial, j) for trial in range(8) for j in range(2 + ((trial ^ trial//2) & 1))]
+    inputs = list(expected.values())
+    results = []
+    require([(line[0], line[1]) for line in flows] == expected_jobs, "Missing or duplicate pipeline job")
+    for row in flows:
+        trial, model, release, began, end, label, digest, margin, core, decision, control, tx, tc, seq = row
+        bank = int(model == 1)
+        index = trial // 2 + int(model == 2)
+        require((label, digest, margin) == inputs[bank][index] and core == bank,
+                "Pipeline output or physical core differs")
+        threshold = (24 if trial % 2 == 0 else 40) if pipeline_rx else 32
+        require(decision == label | (128 if margin < threshold else 0)
+                and 1 <= seq <= len(frames) and frames[seq-1] == f"P{trial}{model}{decision:02x}!".encode()
+                and release <= began < end <= control <= tx < tc and tc-tx >= 670,
+                "Pipeline dependency or physical UART frame does not match")
+        results.append(dict(trial=trial, model=model, core=core, release=release, inference_start=began,
+                            inference_end=end, control=control, tx_start=tx, wire_complete=tc,
+                            sequence=seq, models=2 + ((trial ^ trial//2) & 1)))
+        if pipeline_rx:
+            require(release < receive[trial] <= control, "UART packet was not consumed before the decision")
+            results[-1]["rx_read_complete" if freertos else "rx_irq"] = receive[trial]
+    sent = sorted(results, key=lambda r: r["sequence"])
+    require([r["sequence"] for r in sent] == list(range(1, 21)) and all(
+        a["wire_complete"] <= b["tx_start"] for a, b in zip(sent, sent[1:])),
+        "Pipeline UART transmissions overlap or have inconsistent sequence numbers")
+    if freertos:
+        return results, dict(observation="model start/end, task core, RX read completion and UART endpoint")
+    require(all(a[0] <= b[0] for a, b in zip(trace, trace[1:])), "Mixed pipeline trace is unordered")
+    for r in results:
+        slot = 0 if r["model"] == 1 else 3 if r["model"] == 0 else 4
+        actual = [thread for t, cpu, event, thread in trace
+                  if event == 1 and cpu == r["core"] and t <= r["inference_start"]]
+        require(actual and actual[-1] == slot, "Native inference dispatch differs")
+    return results, dict(pro_ipis=header[2], app_ipis=header[3], events=[list(e) for e in trace])
+
+
+def verify_run(raw, expected, smp=False, freertos=False, pipeline=False, pipeline_rx=False):
+    if pipeline:
+        return verify_pipeline(raw, expected, pipeline_rx, freertos)
+    if smp:
+        return verify_smp(raw, expected, freertos)
+    return (verify_tinyml(raw, expected) if expected else verify_uart(raw)), None
+
+
 def replay(build, output, expected, oracle_hashes):
     plan = read(output / "protocol.json")
     for name in IMAGES:
@@ -189,13 +343,37 @@ def replay(build, output, expected, oracle_hashes):
     require(proof["flash_sha256"] == plan["original_sha256"], "ESP32 recovery proof differs")
     require(plan.get("oracle_sha256") == oracle_hashes, "ESP32 model oracle binding differs")
     rows = []
+    traces = {}
     for reset in range(1, plan["resets"] + 1):
         raw = output / f"reset-{reset}.uart"
         require(sha(raw) == read(raw.with_suffix(".json"))["sha256"], "ESP32 serial capture hash differs")
-        verified = verify_tinyml(raw, expected) if expected else verify_uart(raw)
+        verified, trace = verify_run(raw, expected, plan.get("smp", False), plan.get("freertos", False),
+                                     plan.get("pipeline", False), plan.get("pipeline_rx", False))
         rows.extend(dict(row, reset=reset) for row in verified)
+        if trace is not None:
+            traces[str(reset)] = trace
     result = dict(resets=plan["resets"], core="PRO", cpu_hz=240_000_000)
-    if expected:
+    if plan.get("pipeline"):
+        cases = {}
+        for row in rows:
+            key = (row["reset"], row["trial"], row["models"])
+            cases[key] = max(cases.get(key, 0), row["wire_complete"] - row["release"])
+        result = dict(resets=plan["resets"], clock_hz=240_000_000, arms={
+            str(models): dict(windows=sum(m == models for _, _, m in cases),
+                median_completion_us=median(value for (_, _, m), value in cases.items() if m == models))
+            for models in (2, 3)})
+        freeze(output / "dispatch-traces.json", traces)
+    elif traces:
+        result = dict(resets=plan["resets"], clock_hz=240_000_000, arms={})
+        for cores in (1, 2):
+            group = [row for row in rows if row["cores_for_workload"] == cores]
+            result["arms"][str(cores)] = dict(windows=len(group),
+                median_completion_us=median(row["completion_us"] for row in group))
+            if not plan.get("freertos"):
+                result["arms"][str(cores)]["median_model_overlap_us"] = median(
+                    row["simultaneous_model_us"] for row in group)
+        freeze(output / "dispatch-traces.json", traces)
+    elif expected:
         result.update(correct=len(rows), model_cases_per_reset={k: len(v) for k, v in expected.items()})
     else:
         summary = {}
@@ -213,6 +391,11 @@ def run(args):
     if args.replay:
         replay(args.build, args.output, expected, oracle_hashes)
         return
+    smp = args.smp or args.freertos_smp
+    pipeline_rx = args.pipeline_rx or args.pipeline_freertos
+    pipeline = args.pipeline or pipeline_rx
+    freertos = args.freertos_smp or args.pipeline_freertos
+    require(not (smp or pipeline) or expected, "A multicore run requires the original model oracles")
     images = {name: sha(args.build / name) for name in IMAGES}
     args.output.mkdir(parents=True, exist_ok=False)
     signal.signal(signal.SIGTERM, interrupt)
@@ -225,6 +408,14 @@ def run(args):
                     images=images, resets=args.resets, flash_baud=args.flash_baud)
         if oracle_hashes:
             plan["oracle_sha256"] = oracle_hashes
+        if smp:
+            plan["smp"] = True
+        if freertos:
+            plan["freertos"] = True
+        if pipeline:
+            plan["pipeline"] = True
+        if pipeline_rx:
+            plan.update(pipeline_rx=True, rx_commands_hex=[command_frame(i).hex() for i in range(8)])
         freeze(args.output / "protocol.json", plan)
         try:
             commands(args, args.output / "program.log", "write_flash", "0x1000",
@@ -232,12 +423,9 @@ def run(args):
                      "0x10000", str(args.build / IMAGES[2]))
             for reset in range(1, args.resets + 1):
                 raw = args.output / f"reset-{reset}.uart"
-                capture(args.port, raw)
+                capture(args.port, raw, pipeline_rx)
                 freeze(raw.with_suffix(".json"), dict(reset=reset, sha256=sha(raw)))
-                if expected:
-                    verify_tinyml(raw, expected)
-                else:
-                    verify_uart(raw)
+                verify_run(raw, expected, smp, freertos, pipeline, pipeline_rx)
         finally:
             # Keep the persistent backup and attempt recovery even if a run fails.
             signal.signal(signal.SIGINT, signal.SIG_IGN)
@@ -260,6 +448,12 @@ if __name__ == "__main__":
     cli.add_argument("--lock", type=Path)
     cli.add_argument("--reuse-backup", type=Path)
     cli.add_argument("--tinyml-oracles", type=Path)
+    study = cli.add_mutually_exclusive_group()
+    study.add_argument("--smp", action="store_true")
+    study.add_argument("--freertos-smp", action="store_true")
+    study.add_argument("--pipeline", action="store_true")
+    study.add_argument("--pipeline-rx", action="store_true")
+    study.add_argument("--pipeline-freertos", action="store_true")
     cli.add_argument("--flash-baud", type=int, choices=(115200, 230400, 460800), default=460800)
     cli.add_argument("--resets", type=int, default=3, choices=range(1, 4))
     cli.add_argument("--replay", action="store_true")

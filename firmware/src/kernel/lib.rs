@@ -5,10 +5,14 @@
 extern crate alloc;
 
 mod arch;
+#[cfg(feature = "coordination")]
+pub mod coordination;
 mod ipc;
 pub mod meldrt;
 mod scheduler;
 pub mod user;
+#[cfg(feature = "coordination")]
+pub mod trace;
 #[path = "../wasm/mod.rs"]
 pub mod wasm;
 
@@ -166,6 +170,15 @@ extern "C" fn hepha_select_context(saved_sp: usize) -> usize {
     locked(|scheduler, cs| {
         let previous = scheduler.running();
         let next_sp = scheduler.switch(saved_sp);
+        #[cfg(feature = "coordination")]
+        if previous != scheduler.running() {
+            if let Some(old) = previous {
+                if scheduler.is_ready(old) {
+                    trace::task(trace::Kind::Preempt, old, 0);
+                }
+            }
+            trace::task(trace::Kind::Dispatch, scheduler.running().unwrap(), 0);
+        }
         user::restore_context(scheduler, cs, previous, next_sp);
         next_sp
     })

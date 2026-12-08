@@ -39,3 +39,23 @@ Pass `--tinyml-oracles "$FIXTURES"` to both capture and replay if using the
 TinyML build. The capture requires an explicitly selected board and holds
 its serial lock. It verifies a persistent backup before writing and
 validates the original entire flash after restoration.
+
+## Dual-core replay
+
+Build `hepha-esp32-smp` with `--features smp-replay` for the model
+affinity control. Build `hepha-esp32-pipeline` with
+`--features pipeline-rx` for the two- and three-model
+workload with incoming serial commands. Use a dual-core ESP32 bootloader,
+the 4 MB partition layout above, and the same input binding records.
+Select `--smp` or `--pipeline-rx` in the capture command.
+
+The FreeRTOS controls use ESP-IDF 5.2.5. With the same model fixtures and
+Xtensa toolchain, build `freertos_baseline` as a Rust static library.
+Configure `HEPHA_REPLAY_LIBRARY` with the path to that
+`libhepha_replay_models.a`, then build the ESP-IDF project in the same
+directory for ESP32. The default target is the affinity control. Set
+`-DHEPHA_PIPELINE_BASELINE=ON` for the UART command workload. Stage its
+bootloader, partition table, application and ELF under the names above.
+Capture using `--freertos-smp` or `--pipeline-freertos`, with the same
+oracle directory and USB-UART connection. Both serial input and output
+are used in the latter case.

@@ -3,6 +3,8 @@
 use core::sync::atomic::{AtomicU32, Ordering::{Relaxed, Release}, compiler_fence};
 use cortex_m::{asm, interrupt::free, peripheral::{DWT, NVIC}};
 use hepha_kernel::Semaphore;
+#[cfg(feature = "coordination")]
+use hepha_kernel::{coordination, trace};
 use stm32f4xx_hal::{pac::{self, interrupt}, serial::Tx};
 
 const RCC_AHB1ENR: usize = 0x4002_3830;
@@ -96,6 +98,8 @@ impl TxDma {
             while read(STREAM_FCR) & (7 << 3) == 4 << 3 {
                 assert!(DWT::cycle_count().wrapping_sub(start) < 8400, "DMA FIFO stayed empty");
             }
+            #[cfg(feature = "coordination")]
+            coordination::start_uart(bytes.len());
             write(USART_CR3, read(USART_CR3) | USART_DMAT);
             start
         });
@@ -125,6 +129,13 @@ impl TxDma {
 
 #[interrupt]
 fn DMA1_STREAM6() {
+    #[cfg(feature = "coordination")]
+    trace::irq(16 + pac::Interrupt::DMA1_STREAM6 as u32, dma_irq);
+    #[cfg(not(feature = "coordination"))]
+    dma_irq();
+}
+
+fn dma_irq() {
     let status = read(DMA_HISR) & DMA_FLAGS;
     write(DMA_HIFCR, status);
     write(USART_CR3, read(USART_CR3) & !USART_DMAT);
@@ -134,13 +145,24 @@ fn DMA1_STREAM6() {
         return;
     }
     DMA_CYCLE.store(DWT::cycle_count(), Relaxed);
+    #[cfg(feature = "coordination")]
+    coordination::dma_complete();
     write(USART_CR1, read(USART_CR1) | USART_TCIE);
 }
 
 #[interrupt]
 fn USART2() {
+    #[cfg(feature = "coordination")]
+    trace::irq(16 + pac::Interrupt::USART2 as u32, uart_irq);
+    #[cfg(not(feature = "coordination"))]
+    uart_irq();
+}
+
+fn uart_irq() {
     if read(USART_SR) & USART_TC != 0 && read(USART_CR1) & USART_TCIE != 0 {
         UART_CYCLE.store(DWT::cycle_count(), Relaxed);
+        #[cfg(feature = "coordination")]
+        coordination::finish_uart();
         write(USART_CR1, read(USART_CR1) & !USART_TCIE);
         assert!(COMPLETE.give());
     }

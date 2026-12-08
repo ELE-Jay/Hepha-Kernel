@@ -118,6 +118,8 @@ impl Scheduler {
             delivery: None,
             notifications: 0,
         };
+        #[cfg(feature = "coordination")]
+        super::trace::task(super::trace::Kind::Ready, thread, u32::from(priority));
     }
 
     fn next_order(&mut self) -> u64 {
@@ -138,6 +140,41 @@ impl Scheduler {
 
     pub(crate) fn running(&self) -> Option<Thread> {
         self.running
+    }
+
+    #[cfg(feature = "coordination")]
+    pub(crate) fn is_ready(&self, thread: Thread) -> bool {
+        self.tasks[thread.0].state == State::Ready
+    }
+
+    #[cfg(feature = "coordination")]
+    pub(crate) fn accepts_job(&self, thread: Thread) -> bool {
+        let task = &self.tasks[thread.0];
+        task.priority != IDLE_PRIORITY && !matches!(task.state, State::Empty | State::Finished)
+    }
+
+    #[cfg(feature = "coordination")]
+    pub(crate) fn coordination_successor(&self) -> Option<Thread> {
+        let current = self.running?;
+        if self.handoff.is_some() || self.next() != Some(current) {
+            return None;
+        }
+        let candidate = self.ready_except(Some(current))?;
+        (self.tasks[candidate.0].priority != IDLE_PRIORITY).then_some(candidate)
+    }
+
+    #[cfg(feature = "coordination")]
+    pub(crate) fn masks(&self) -> (u32, u32) {
+        let mut ready = 0;
+        let mut blocked = 0;
+        for (slot, task) in self.tasks.iter().enumerate() {
+            match task.state {
+                State::Ready => ready |= 1 << slot,
+                State::Sleeping(_) | State::Waiting { .. } => blocked |= 1 << slot,
+                _ => (),
+            }
+        }
+        (ready, blocked)
     }
 
     pub(crate) fn needs_switch(&self) -> bool {
@@ -176,6 +213,22 @@ impl Scheduler {
         task.state = state;
         task.order = order;
         task.delivery = None;
+        #[cfg(feature = "coordination")]
+        {
+            use super::trace::{self, Kind};
+            let event = match state {
+                State::Finished => Kind::ThreadExit,
+                _ => Kind::Block,
+            };
+            let reason = match state {
+                State::Sleeping(_) => 1,
+                State::Waiting { channel: Channel::Semaphore(_), .. } => 2,
+                State::Waiting { channel: Channel::Mailbox(_), .. } => 3,
+                State::Waiting { channel: Channel::Notification, .. } => 4,
+                _ => 0,
+            };
+            trace::task(event, thread, reason);
+        }
         thread
     }
 
@@ -250,6 +303,8 @@ impl Scheduler {
         task.state = State::Ready;
         task.order = order;
         task.delivery = delivery;
+        #[cfg(feature = "coordination")]
+        super::trace::task(super::trace::Kind::Resume, Thread(index), 0);
     }
 
     fn end_handoff(&mut self, thread: Thread) {
@@ -259,15 +314,19 @@ impl Scheduler {
     }
 
     pub(crate) fn offer_handoff(&mut self, recipient: Thread) -> bool {
+        self.offer_handoff_for(recipient, HANDOFF_TICKS)
+    }
+
+    pub(crate) fn offer_handoff_for(&mut self, recipient: Thread, ticks: u8) -> bool {
         let donor = self.running.expect("thread context required");
-        if self.handoff.is_some()
+        if ticks == 0 || self.handoff.is_some()
             || self.next() != Some(donor)
             || self.ready_except(Some(donor)) != Some(recipient)
             || self.tasks[recipient.0].priority == IDLE_PRIORITY
         {
             return false;
         }
-        self.handoff = Some(Handoff { donor, recipient, ticks_left: HANDOFF_TICKS });
+        self.handoff = Some(Handoff { donor, recipient, ticks_left: ticks });
         true
     }
 
@@ -391,6 +450,22 @@ mod tests {
         for _ in 0..HANDOFF_TICKS {
             scheduler.advance_tick();
         }
+        assert_eq!(dispatch(&mut scheduler), donor);
+    }
+
+    #[test]
+    fn handoff_for_a_longer_stage_still_expires() {
+        let mut scheduler = Scheduler::new();
+        let donor = task(&mut scheduler, 3);
+        let recipient = task(&mut scheduler, 4);
+        assert_eq!(dispatch(&mut scheduler), donor);
+        assert!(scheduler.offer_handoff_for(recipient, 9));
+        assert_eq!(dispatch(&mut scheduler), recipient);
+        for _ in 0..8 {
+            scheduler.advance_tick();
+            assert!(!scheduler.needs_switch());
+        }
+        scheduler.advance_tick();
         assert_eq!(dispatch(&mut scheduler), donor);
     }
 

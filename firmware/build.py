@@ -20,6 +20,8 @@ def build(args):
                CARGO_TARGET_DIR=str(target), CARGO_PROFILE_RELEASE_DEBUG="0")
     env.pop("HEPHA_GUEST_DIR", None)
     env.pop("HEPHA_TINYML_DIR", None)
+    env.pop("HEPHA_SENSOR_REPLAY_DIR", None)
+    env.pop("HEPHA_VISION_REPLAY_DIR", None)
     if args.guest_dir:
         env["HEPHA_GUEST_DIR"] = str(args.guest_dir.resolve())
     binary = "hepha-f407"
@@ -31,6 +33,25 @@ def build(args):
     if args.mpu_checks:
         binary = "hepha-mpu-f407"
         feature = ["--features", "mpu-checks"]
+    if args.mpu_cost:
+        binary = "hepha-mpu-cost-f407"
+    if args.coordination:
+        binary = "hepha-schedule-f407"
+        feature = ["--features", "coordination"]
+    if args.sensor_replay_dir:
+        env["HEPHA_SENSOR_REPLAY_DIR"] = str(args.sensor_replay_dir.resolve())
+        env["CARGO_PROFILE_RELEASE_OPT_LEVEL"] = "s"
+        binary = "hepha-sensors-f407"
+        stages = (args.sensor_replay_dir / "priors.rs").is_file()
+        if args.sensor_flash and stages:
+            raise ValueError("The stage control requires the matched SRAM layout")
+        sensor = "sensor-stages" if stages else "sensor-flash" if args.sensor_flash else "sensor-replay"
+        feature = ["--features", sensor]
+    if args.vision_replay_dir:
+        env["HEPHA_VISION_REPLAY_DIR"] = str(args.vision_replay_dir.resolve())
+        env["CARGO_PROFILE_RELEASE_OPT_LEVEL"] = "s"
+        binary = "hepha-vision-f407"
+        feature = ["--features", "vision-replay" if args.vision_flash else "vision-sram"]
     mode = ["--offline"] if args.offline else []
     subprocess.run(["cargo", "build", "--bin", binary, "--locked", "--release",
                     "--target", TARGET, "--jobs", "2", *feature, *mode],
@@ -54,5 +75,16 @@ if __name__ == "__main__":
     workload.add_argument("--guest-dir", type=Path)
     workload.add_argument("--tinyml-dir", type=Path)
     workload.add_argument("--mpu-checks", action="store_true")
+    workload.add_argument("--mpu-cost", action="store_true")
+    workload.add_argument("--coordination", action="store_true")
+    workload.add_argument("--sensor-replay-dir", type=Path)
+    workload.add_argument("--vision-replay-dir", type=Path)
+    cli.add_argument("--sensor-flash", action="store_true")
+    cli.add_argument("--vision-flash", action="store_true")
     cli.add_argument("--offline", action="store_true")
-    build(cli.parse_args())
+    args = cli.parse_args()
+    if args.sensor_flash and not args.sensor_replay_dir:
+        cli.error("--sensor-flash requires --sensor-replay-dir")
+    if args.vision_flash and not args.vision_replay_dir:
+        cli.error("--vision-flash requires --vision-replay-dir")
+    build(args)

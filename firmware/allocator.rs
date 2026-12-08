@@ -6,8 +6,6 @@ use core::cell::RefCell;
 use core::ptr::{self, NonNull};
 use cortex_m::interrupt::{self, Mutex};
 
-const HEAP_SIZE: usize = 32 * 1024;
-
 struct KernelHeap(Mutex<RefCell<Heap<16>>>);
 
 // Allocations and reclamation serialize with IRQs on this single-core board.
@@ -32,10 +30,12 @@ static HEAP: KernelHeap = KernelHeap(Mutex::new(RefCell::new(Heap::empty())));
 
 unsafe extern "C" {
     static mut __rust_heap_start: u8;
+    static mut __rust_heap_end: u8;
 }
 
 // Called once with interrupts disabled, before any thread is allocated.
 pub fn init_heap() {
     let start = (&raw mut __rust_heap_start) as usize;
-    interrupt::free(|cs| unsafe { HEAP.0.borrow(cs).borrow_mut().init(start, HEAP_SIZE) });
+    let end = (&raw mut __rust_heap_end) as usize;
+    interrupt::free(|cs| unsafe { HEAP.0.borrow(cs).borrow_mut().init(start, end - start) });
 }

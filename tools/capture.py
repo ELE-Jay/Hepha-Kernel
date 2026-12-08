@@ -65,12 +65,12 @@ def refine(seed):
     return digest
 
 
-def sram_symbol(build, names):
+def sram_symbol(build, names, regions=((0x20000000, 0x20020000),)):
     for line in (build / "symbols.txt").read_text().splitlines():
         values = line.split()
         if len(values) == 4 and values[3] in names:
             addr, size = (int(value, 16) for value in values[:2])
-            require(0x20000000 <= addr < addr + size <= 0x20020000, "Witness outside SRAM")
+            require(any(lo <= addr < addr + size <= hi for lo, hi in regions), "Witness outside SRAM")
             return addr, size, values[3]
     raise ValueError("Missing firmware witness: {}".format(", ".join(names)))
 

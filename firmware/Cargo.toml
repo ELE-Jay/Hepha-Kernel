@@ -26,9 +26,42 @@ required-features = ["mpu-checks"]
 test = false
 bench = false
 
+[[bin]]
+name = "hepha-mpu-cost-f407"
+path = "mpu_cost.rs"
+test = false
+bench = false
+
+[[bin]]
+name = "hepha-schedule-f407"
+path = "co_schedule.rs"
+required-features = ["coordination"]
+test = false
+bench = false
+
+[[bin]]
+name = "hepha-sensors-f407"
+path = "sensor_replay.rs"
+required-features = ["sensor-replay"]
+test = false
+bench = false
+
+[[bin]]
+name = "hepha-vision-f407"
+path = "vision_replay.rs"
+required-features = ["vision-replay"]
+test = false
+bench = false
+
 [features]
 tinyml-replay = []
 mpu-checks = []
+coordination = []
+sensor-replay = ["coordination"]
+sensor-stages = ["sensor-replay"]
+sensor-flash = ["sensor-replay"]
+vision-replay = ["coordination"]
+vision-sram = ["vision-replay"]
 
 [dependencies]
 buddy_system_allocator = { version = "=0.11.0", default-features = false }
