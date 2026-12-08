@@ -7,6 +7,8 @@ extern crate alloc;
 mod arch;
 #[cfg(feature = "coordination")]
 pub mod coordination;
+#[cfg(feature = "coordination")]
+pub mod inference;
 mod ipc;
 pub mod meldrt;
 mod scheduler;
@@ -30,6 +32,9 @@ pub use scheduler::{NotifyError, Thread};
 use scheduler::{IDLE_PRIORITY, Scheduler};
 
 static SCHEDULER: Mutex<RefCell<Scheduler>> = Mutex::new(RefCell::new(Scheduler::new()));
+
+#[cfg(feature = "phase2-resources")]
+static SWITCH_COST: Mutex<RefCell<[u32; 5]>> = Mutex::new(RefCell::new([0; 5]));
 
 fn locked<T>(operation: impl FnOnce(&mut Scheduler, &CriticalSection) -> T) -> T {
     interrupt::free(|cs| operation(&mut SCHEDULER.borrow(cs).borrow_mut(), cs))
@@ -97,6 +102,23 @@ pub fn uptime_ticks() -> u32 {
 
 pub fn current_stack_bottom() -> usize {
     locked(|scheduler, _| scheduler.stack_bottom())
+}
+
+#[cfg(feature = "phase2-resources")]
+pub fn stack_watermarks() -> [(usize, usize); scheduler::CAPACITY] {
+    locked(|scheduler, _| scheduler.stack_ranges().map(|(bottom, top)| {
+        // These are exclusive, fixed kernel allocations. Local IRQs remain masked
+        // while the supervisor reads the paint without mutating live frames.
+        let first = (bottom..top).step_by(4).find(|&word| unsafe {
+            (word as *const u32).read_volatile() != arch::STACK_PAINT
+        }).unwrap_or(top);
+        (top-bottom, top-first)
+    }))
+}
+
+#[cfg(feature = "phase2-resources")]
+pub fn switch_costs() -> [u32; 5] {
+    interrupt::free(|cs| *SWITCH_COST.borrow(cs).borrow())
 }
 
 pub fn yield_now() {
@@ -168,6 +190,8 @@ pub fn finish_current() -> ! {
 #[unsafe(no_mangle)]
 extern "C" fn hepha_select_context(saved_sp: usize) -> usize {
     locked(|scheduler, cs| {
+        #[cfg(feature = "phase2-resources")]
+        let (stamp, was_idle) = (cortex_m::peripheral::DWT::cycle_count(), scheduler.idle_running());
         let previous = scheduler.running();
         let next_sp = scheduler.switch(saved_sp);
         #[cfg(feature = "coordination")]
@@ -180,6 +204,18 @@ extern "C" fn hepha_select_context(saved_sp: usize) -> usize {
             trace::task(trace::Kind::Dispatch, scheduler.running().unwrap(), 0);
         }
         user::restore_context(scheduler, cs, previous, next_sp);
+        #[cfg(feature = "phase2-resources")]
+        {
+            let cost = cortex_m::peripheral::DWT::cycle_count().wrapping_sub(stamp);
+            let mut stats = SWITCH_COST.borrow(cs).borrow_mut();
+            stats[0] += 1;
+            stats[1] = stats[1].saturating_add(cost);
+            stats[2] = stats[2].max(cost);
+            if was_idle {
+                stats[3] = stats[3].saturating_add(stamp.wrapping_sub(stats[4]));
+            }
+            stats[4] = stamp;
+        }
         next_sp
     })
 }

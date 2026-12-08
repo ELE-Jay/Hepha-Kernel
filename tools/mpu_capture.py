@@ -75,7 +75,7 @@ def run(args):
         freeze(args.output / "protocol.json", plan)
         signal.signal(signal.SIGTERM, interrupted)
         guard = uid_guard(plan["uid"])
-        with board_session(args.output, plan["original_flash"], plan["uid"], args.lock):
+        with board_session(args.output, plan["original_flash"], plan["uid"], args.lock, args.reference_backup):
             program(image, args.output / "program.log", plan["uid"])
             for reset in range(1, plan["resets"] + 1):
                 raw = args.output / f"reset-{reset}.bin"
@@ -117,6 +117,7 @@ if __name__ == "__main__":
     parser.add_argument("--build", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--board-reference", type=Path)
+    parser.add_argument("--reference-backup", type=Path)
     parser.add_argument("--lock", type=Path, default=DEFAULT_LOCK)
     parser.add_argument("--resets", type=int, default=3, choices=range(1, 4))
     parser.add_argument("--replay", action="store_true")

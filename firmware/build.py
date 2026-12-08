@@ -22,6 +22,7 @@ def build(args):
     env.pop("HEPHA_TINYML_DIR", None)
     env.pop("HEPHA_SENSOR_REPLAY_DIR", None)
     env.pop("HEPHA_VISION_REPLAY_DIR", None)
+    env.pop("HEPHA_PHASE2_EXIT_DIR", None)
     if args.guest_dir:
         env["HEPHA_GUEST_DIR"] = str(args.guest_dir.resolve())
     binary = "hepha-f407"
@@ -38,6 +39,17 @@ def build(args):
     if args.coordination:
         binary = "hepha-schedule-f407"
         feature = ["--features", "coordination"]
+    if args.phase2_exit_dir:
+        env["HEPHA_PHASE2_EXIT_DIR"] = str(args.phase2_exit_dir.resolve())
+        binary = "hepha-phase2-f407"
+        features = "phase2-exit"
+        if args.phase2_resume:
+            binary, features = "hepha-resume-f407", "phase2-resume"
+        if args.phase2_unified:
+            binary, features = "hepha-unified-f407", "phase2-unified"
+        if args.phase2_resources:
+            binary, features = "hepha-unified-f407", "phase2-resources"
+        feature = ["--features", features]
     if args.sensor_replay_dir:
         env["HEPHA_SENSOR_REPLAY_DIR"] = str(args.sensor_replay_dir.resolve())
         env["CARGO_PROFILE_RELEASE_OPT_LEVEL"] = "s"
@@ -77,6 +89,11 @@ if __name__ == "__main__":
     workload.add_argument("--mpu-checks", action="store_true")
     workload.add_argument("--mpu-cost", action="store_true")
     workload.add_argument("--coordination", action="store_true")
+    workload.add_argument("--phase2-exit-dir", type=Path)
+    phase2 = cli.add_mutually_exclusive_group()
+    phase2.add_argument("--phase2-resume", action="store_true")
+    phase2.add_argument("--phase2-unified", action="store_true")
+    phase2.add_argument("--phase2-resources", action="store_true")
     workload.add_argument("--sensor-replay-dir", type=Path)
     workload.add_argument("--vision-replay-dir", type=Path)
     cli.add_argument("--sensor-flash", action="store_true")
@@ -87,4 +104,6 @@ if __name__ == "__main__":
         cli.error("--sensor-flash requires --sensor-replay-dir")
     if args.vision_flash and not args.vision_replay_dir:
         cli.error("--vision-flash requires --vision-replay-dir")
+    if (args.phase2_resume or args.phase2_unified or args.phase2_resources) and not args.phase2_exit_dir:
+        cli.error("Phase II variants require --phase2-exit-dir")
     build(args)

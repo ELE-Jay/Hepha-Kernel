@@ -5,14 +5,22 @@ use core::arch::global_asm;
 use cortex_m::{asm, interrupt, peripheral::SCB};
 
 pub type Entry = extern "C" fn() -> !;
+#[cfg(feature = "phase2-resources")]
+pub(super) const STACK_PAINT: u32 = 0xa5e7_3c19;
 
 pub(super) fn stack(entry: Entry, bytes: usize) -> (usize, usize, usize) {
     // Thread stacks stay allocated for the lifetime of this firmware.
     // u64 storage gives the hardware exception frame 8-byte alignment.
-    let words = alloc::boxed::Box::leak(vec![0u64; bytes.div_ceil(8)].into_boxed_slice());
+    let paint = if cfg!(feature = "phase2-resources") { 0xa5e7_3c19_a5e7_3c19u64 } else { 0 };
+    let words = alloc::boxed::Box::leak(vec![paint; bytes.div_ceil(8)].into_boxed_slice());
     let base = words.as_mut_ptr();
     let bottom = base.expose_provenance();
     let top = bottom + words.len() * size_of::<u64>();
+    #[cfg(feature = "phase2-resources")]
+    {
+        let frame_start = words.len() - (SOFTWARE_WORDS + BASIC_WORDS).div_ceil(2);
+        words[frame_start..].fill(0);
+    }
     let frame = unsafe { initial_frame(top, entry as usize, 0, [0; 3]) };
     (frame, bottom, top)
 }

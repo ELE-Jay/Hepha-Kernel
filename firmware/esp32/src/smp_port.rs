@@ -13,17 +13,29 @@ use esp_hal::{
 #[path = "../../src/kernel/scheduler.rs"]
 mod scheduler;
 use scheduler::{CAPACITY, IDLE_PRIORITY, Scheduler, Thread};
+#[cfg(feature = "phase2-sweep")]
+#[allow(dead_code)]
+#[path = "../../src/kernel/inference.rs"]
+pub mod inference;
+
+#[cfg(feature = "phase2-sweep")]
+#[derive(Clone, Copy)]
+struct ModelJob {
+    execution: inference::Execution,
+    deadline: u32,
+    started: u32,
+}
 
 const TICK: u32 = 240_000;
 const TIMER0: u32 = 1 << 6;
 const SOFTWARE0: u32 = 1 << 7;
 const STACK_GUARD: u32 = 0x4845_5048;
-const STACK_WORDS: usize = 24 * 1024 / 4;
+const STACK_WORDS: usize = if cfg!(feature = "phase2-migrate") { 32 } else { 24 } * 1024 / 4;
 const WINDOWED_CALL4: u32 = (1 << 18) | (1 << 16);
 const EVENTS: usize = 640;
 type Entry = extern "C" fn() -> !;
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Task {
     core: usize,
     thread: Thread,
@@ -50,12 +62,16 @@ struct RunQueue {
     next_tick: u32,
     ipis: u32,
     online: bool,
+    #[cfg(feature = "phase2-sweep")]
+    models: [Option<ModelJob>; CAPACITY],
 }
 
 impl RunQueue {
     const fn new() -> Self {
         Self { scheduler: Scheduler::new(), contexts: [const { None }; CAPACITY],
-               next_tick: 0, ipis: 0, online: false }
+               next_tick: 0, ipis: 0, online: false,
+               #[cfg(feature = "phase2-sweep")]
+               models: [None; CAPACITY] }
     }
 }
 
@@ -67,11 +83,15 @@ struct Shared {
     trace: [[u32; 4]; EVENTS],
     count: usize,
     overflow: usize,
+    #[cfg(feature = "phase2-migrate")]
+    transfer: Option<Transfer>,
 }
 
 static STATE: Mutex<RefCell<Shared>> = Mutex::new(RefCell::new(Shared {
     queues: [const { RunQueue::new() }; 2], used: 0, pro_irq: None, app_irq: None,
     trace: [[0; 4]; EVENTS], count: 0, overflow: 0,
+    #[cfg(feature = "phase2-migrate")]
+    transfer: None,
 }));
 
 #[repr(align(16))]
@@ -268,21 +288,22 @@ fn start() -> ! {
 }
 
 pub fn notify(task: Task) {
-    locked(|state| {
-        let queue = &mut state.queues[task.core];
-        assert!(queue.online);
-        queue.scheduler.notify_thread(task.thread, None).unwrap();
-        let wake = queue.scheduler.needs_switch();
-        if wake {
-            if task.core == cpu() {
-                request_switch();
-            } else if task.core == 0 {
-                state.pro_irq.as_ref().unwrap().raise();
-            } else {
-                state.app_irq.as_ref().unwrap().raise();
-            }
+    locked(|state| notify_locked(state, task));
+}
+
+fn notify_locked(state: &mut Shared, task: Task) {
+    let queue = &mut state.queues[task.core];
+    assert!(queue.online);
+    queue.scheduler.notify_thread(task.thread, None).unwrap();
+    if queue.scheduler.needs_switch() {
+        if task.core == cpu() {
+            request_switch();
+        } else if task.core == 0 {
+            state.pro_irq.as_ref().unwrap().raise();
+        } else {
+            state.app_irq.as_ref().unwrap().raise();
         }
-    });
+    }
 }
 
 pub fn take_notification() {
@@ -302,4 +323,126 @@ pub fn take_notification() {
             core::hint::spin_loop();
         }
     }
+}
+
+#[cfg(feature = "phase2-sweep")]
+pub fn sleep_ticks(ticks: u32) {
+    assert!(ticks > 0 && ticks < (i32::MAX as u32));
+    locked(|state| {
+        state.queues[cpu()].scheduler.sleep(ticks);
+        request_switch();
+    });
+}
+
+#[cfg(feature = "phase2-sweep")]
+pub fn start_model(plan: inference::Plan, deadline: u32) {
+    locked(|state| {
+        let now = timestamp();
+        let queue = &mut state.queues[cpu()];
+        let thread = queue.scheduler.running().unwrap();
+        let mut execution = inference::Execution::admit(plan).unwrap();
+        assert_eq!(execution.start(now.wrapping_sub(deadline) as i32 > 0).unwrap(), inference::Status::Running);
+        assert!(queue.models[thread.index()].replace(ModelJob {execution, deadline, started: now}).is_none());
+    });
+}
+
+#[cfg(feature = "phase2-sweep")]
+pub fn model_boundary(unit: u16, margin: Option<u32>) -> inference::Status {
+    locked(|state| {
+        let now = timestamp();
+        let queue = &mut state.queues[cpu()];
+        let thread = queue.scheduler.running().unwrap();
+        let slot = &mut queue.models[thread.index()];
+        let job = slot.as_mut().unwrap();
+        let status = job.execution.checkpoint(unit, margin, now.wrapping_sub(job.started),
+                                              now.wrapping_sub(job.deadline) as i32 > 0).unwrap();
+        if status.terminal() {
+            *slot = None;
+            if status == inference::Status::EarlyExited {
+                emit(state, 3, thread);
+            }
+        } else {
+            job.execution.start(false).unwrap();
+            job.started = now;
+        }
+        status
+    })
+}
+
+#[cfg(feature = "phase2-migrate")]
+struct Transfer {
+    request: u32,
+    recipient: Task,
+    saved: inference::Continuation,
+    model: ModelJob,
+    sent: u32,
+}
+
+#[cfg(feature = "phase2-migrate")]
+pub fn move_at_checkpoint(recipient: Task, request: u32, saved: inference::Continuation,
+                          remaining_us: u32, publish_activation: impl FnOnce()) -> bool {
+    locked(|state| {
+        let now = timestamp();
+        let cpu = cpu();
+        let queue = &state.queues[cpu];
+        let thread = queue.scheduler.running().unwrap();
+        let source_busy = queue.scheduler.runnable_work() > 1;
+        let target_idle = state.queues[recipient.core].online
+            && state.queues[recipient.core].scheduler.runnable_work() == 0;
+        let job = state.queues[cpu].models[thread.index()].as_mut().unwrap();
+        let slack = job.deadline.wrapping_sub(now) as i32;
+        assert_eq!(job.execution.checkpoint(saved.completed_units, None,
+                                            now.wrapping_sub(job.started), slack < 0).unwrap(),
+                   inference::Status::Refining);
+        if recipient.core != cpu && source_busy && target_idle && state.transfer.is_none()
+            && slack > remaining_us.saturating_add(1_000) as i32
+        {
+            job.execution.suspend(saved).unwrap();
+            let model = state.queues[cpu].models[thread.index()].take().unwrap();
+            publish_activation();
+            state.transfer = Some(Transfer { request, recipient, saved, model, sent: now });
+            emit(state, 4, thread);
+            notify_locked(state, recipient);
+            true
+        } else {
+            assert_eq!(job.execution.start(false), Ok(inference::Status::Running));
+            job.started = now;
+            false
+        }
+    })
+}
+
+#[cfg(feature = "phase2-migrate")]
+pub fn resume_moved(request: u32, saved: inference::Continuation) -> Option<u32> {
+    locked(|state| {
+        let now = timestamp();
+        let cpu = cpu();
+        let thread = state.queues[cpu].scheduler.running().unwrap();
+        let pending = state.transfer.as_ref()?;
+        if pending.recipient != (Task { core: cpu, thread }) || pending.request != request
+            || pending.saved != saved || state.queues[cpu].models[thread.index()].is_some()
+        {
+            return None;
+        }
+        let mut transfer = state.transfer.take().unwrap();
+        let job = &mut transfer.model;
+        let status = job.execution.resume(saved, now.wrapping_sub(job.deadline) as i32 > 0).unwrap();
+        if status != inference::Status::Refining {
+            return None;
+        }
+        assert_eq!(job.execution.start(false), Ok(inference::Status::Running));
+        job.started = now;
+        state.queues[cpu].models[thread.index()] = Some(transfer.model);
+        emit(state, 5, thread);
+        Some(now.wrapping_sub(transfer.sent))
+    })
+}
+
+#[cfg(feature = "phase2-migrate")]
+pub fn notify_idlest(local: Task, remote: Task) {
+    locked(|state| {
+        let waiting = |task: Task| state.queues[task.core].scheduler.runnable_work();
+        let chosen = if waiting(local) > 1 && waiting(remote) == 0 { remote } else { local };
+        notify_locked(state, chosen);
+    })
 }

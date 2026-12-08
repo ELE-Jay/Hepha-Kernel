@@ -6,6 +6,22 @@
 pub const WEIGHTS_BYTES: usize = 87_946;
 pub const IMAGES_BYTES: usize = 7840;
 pub const INPUTS: u32 = 40;
+const FIRST_LAYER_BYTES: usize = 120;
+const SECOND_LAYER_BYTES: usize = 24 * (108 + 1);
+const THIRD_LAYER_BYTES: usize = 48 * (216 + 1);
+const TILE_PIXELS: usize = 4;
+pub const EARLY_UNIT: u16 = 196usize.div_ceil(TILE_PIXELS) as u16;
+const SECOND_END: u16 = EARLY_UNIT + 49usize.div_ceil(TILE_PIXELS) as u16;
+const THIRD_END: u16 = SECOND_END + 16usize.div_ceil(TILE_PIXELS) as u16;
+pub const FINAL_UNIT: u16 = THIRD_END + 1;
+
+/// Number of fully committed tiles. This position identifies the next unit.
+#[derive(Clone, Copy)]
+pub struct Cursor(u16);
+
+impl Cursor {
+    pub fn completed(self) -> u16 { self.0 }
+}
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct Prediction {
@@ -67,16 +83,41 @@ impl Workspace {
             };
             *pixel = if masked { i8::MIN } else { images[offset + i] as i8 };
         }
-        let mut data = &weights[..];
+        self.first_pool(weights);
+        Some(self.finish(weights))
+    }
+
+    fn first_pool(&mut self, weights: &[u8; WEIGHTS_BYTES]) {
+        let mut data = &weights[..FIRST_LAYER_BYTES];
         let conv1 = Layer::read(&mut data, 9, 12, (5, 8));
+        conv_pool(&self.pixels, 28, 1, &mut self.pool_a, &conv1);
+    }
+
+    pub fn begin_pixels(&mut self, weights: &[u8; WEIGHTS_BYTES], pixels: &[u8; 784]) {
+        self.prepare(pixels);
+        self.first_pool(weights);
+    }
+
+    pub fn prepare(&mut self, pixels: &[u8; 784]) -> Cursor {
+        for (value, &pixel) in self.pixels.iter_mut().zip(pixels) {
+            *value = pixel as i8;
+        }
+        Cursor(0)
+    }
+
+    pub fn finish(&mut self, weights: &[u8; WEIGHTS_BYTES]) -> Prediction {
+        let mut data = &weights[FIRST_LAYER_BYTES..];
         let conv2 = Layer::read(&mut data, 108, 24, (5, 9));
         let conv3 = Layer::read(&mut data, 216, 48, (3, 9));
+        conv_pool(&self.pool_a, 14, 12, &mut self.pool_b, &conv2);
+        conv_pool(&self.pool_b, 7, 24, &mut self.pool_a[..768], &conv3);
+        summarize(&self.classifier(data))
+    }
+
+    fn classifier(&self, mut data: &[u8]) -> [i8; 10] {
         let dense1 = Layer::read(&mut data, 768, 96, (2, 9));
         let dense2 = Layer::read(&mut data, 96, 10, (1, 8));
         assert!(data.is_empty());
-        conv_pool(&self.pixels, 28, 1, &mut self.pool_a, &conv1);
-        conv_pool(&self.pool_a, 14, 12, &mut self.pool_b, &conv2);
-        conv_pool(&self.pool_b, 7, 24, &mut self.pool_a[..768], &conv3);
         let mut hidden = [0; 96];
         dense(&self.pool_a[..768], &mut hidden, &dense1);
         for value in &mut hidden {
@@ -85,8 +126,89 @@ impl Workspace {
         let mut scores = [0; 10];
         dense(&hidden, &mut scores, &dense2);
         softmax(&mut scores);
-        Some(summarize(&scores))
+        scores
     }
+
+    /// Execute one pooled tile or the final classifier in the original Q7 graph.
+    pub fn step(&mut self, weights: &[u8; WEIGHTS_BYTES], cursor: &mut Cursor) -> Option<Prediction> {
+        self.step_with_scores(weights, cursor).map(|(prediction, _)| prediction)
+    }
+
+    pub fn step_with_scores(&mut self, weights: &[u8; WEIGHTS_BYTES], cursor: &mut Cursor)
+        -> Option<(Prediction, [i8; 10])>
+    {
+        let unit = cursor.0;
+        let mut data: &[u8];
+        let result = match unit {
+            0..EARLY_UNIT => {
+                data = &weights[..FIRST_LAYER_BYTES];
+                let layer = Layer::read(&mut data, 9, 12, (5, 8));
+                conv_pool_tile(&self.pixels, 28, 1, &mut self.pool_a, &layer, unit as usize);
+                None
+            }
+            EARLY_UNIT..SECOND_END => {
+                data = &weights[FIRST_LAYER_BYTES..][..SECOND_LAYER_BYTES];
+                let layer = Layer::read(&mut data, 108, 24, (5, 9));
+                conv_pool_tile(&self.pool_a, 14, 12, &mut self.pool_b, &layer, (unit-EARLY_UNIT) as usize);
+                None
+            }
+            SECOND_END..THIRD_END => {
+                data = &weights[FIRST_LAYER_BYTES+SECOND_LAYER_BYTES..][..THIRD_LAYER_BYTES];
+                let layer = Layer::read(&mut data, 216, 48, (3, 9));
+                conv_pool_tile(&self.pool_b, 7, 24, &mut self.pool_a[..768], &layer, (unit-SECOND_END) as usize);
+                None
+            }
+            THIRD_END => {
+                let scores = self.classifier(&weights[FIRST_LAYER_BYTES+SECOND_LAYER_BYTES+THIRD_LAYER_BYTES..]);
+                Some((summarize(&scores), scores))
+            }
+            _ => panic!("inference cursor has already completed"),
+        };
+        cursor.0 += 1;
+        result
+    }
+
+    /// The auxiliary head uses a fixed 2x2 spatial average of the first block.
+    pub fn exit_features(&self) -> [i8; EXIT_FEATURES] {
+        let mut features = [0; EXIT_FEATURES];
+        for (index, feature) in features.iter_mut().enumerate() {
+            let channel = index % 12;
+            let row = index / (7 * 12);
+            let column = (index / 12) % 7;
+            let p = ((row * 2) * 14 + column * 2) * 12 + channel;
+            let sum = [p, p + 12, p + 168, p + 180].into_iter()
+                .map(|offset| i16::from(self.pool_a[offset])).sum::<i16>();
+            *feature = (sum >> 2) as i8;
+        }
+        features
+    }
+}
+
+pub const EXIT_FEATURES: usize = 7 * 7 * 12;
+pub const EXIT_HEAD_BYTES: usize = 10 * (EXIT_FEATURES + 4);
+
+/// Scores from the calibrated int8 head have a model-specific integer margin.
+pub fn early_prediction(features: &[i8; EXIT_FEATURES], head: &[u8; EXIT_HEAD_BYTES]) -> Prediction {
+    let (matrix, bias) = head.split_at(10 * EXIT_FEATURES);
+    let mut logits: [i32; 10] = core::array::from_fn(|class| {
+        let start = class * EXIT_FEATURES;
+        let base = i32::from_le_bytes(bias[class * 4..][..4].try_into().unwrap());
+        base + product(features, &matrix[start..][..EXIT_FEATURES])
+    });
+    let mut top = 0;
+    let mut digest = 2_166_136_261u32;
+    for (class, &logit) in logits.iter().enumerate() {
+        if logit > logits[top] {
+            top = class;
+        }
+        for byte in logit.to_le_bytes() {
+            digest = (digest ^ u32::from(byte)).wrapping_mul(16_777_619);
+        }
+    }
+    let best = logits[top];
+    logits[top] = i32::MIN;
+    let margin = best.saturating_sub(logits.into_iter().max().unwrap()) as u32;
+    Prediction { label: top as u32, digest, margin }
 }
 
 fn product(input: &[i8], weights: &[u8]) -> i32 {
@@ -94,10 +216,26 @@ fn product(input: &[i8], weights: &[u8]) -> i32 {
 }
 
 fn conv_pool(input: &[i8], size: usize, channels: usize, output: &mut [i8], layer: &Layer<'_>) {
+    conv_pool_rows(input, size, channels, output, layer, 0);
+}
+
+fn conv_pool_tile(
+    input: &[i8], size: usize, channels: usize, output: &mut [i8], layer: &Layer<'_>, tile: usize,
+) {
+    let width = layer.bias.len();
+    let start = tile * TILE_PIXELS;
+    let end = (start + TILE_PIXELS).min(output.len() / width);
+    conv_pool_rows(input, size, channels, &mut output[start*width..end*width], layer, start);
+}
+
+fn conv_pool_rows(
+    input: &[i8], size: usize, channels: usize, output: &mut [i8], layer: &Layer<'_>, first: usize,
+) {
     let pooled = size.div_ceil(2);
     let outputs = layer.bias.len();
-    assert_eq!(output.len(), pooled * pooled * outputs);
-    for (index, pixel) in output.chunks_exact_mut(outputs).enumerate() {
+    assert!(output.len() % outputs == 0 && first + output.len()/outputs <= pooled*pooled);
+    for (i, pixel) in output.chunks_exact_mut(outputs).enumerate() {
+        let index = first + i;
         let (py, px) = (index / pooled * 2, index % pooled * 2);
         for (channel, value) in pixel.iter_mut().enumerate() {
             let weight = &layer.weights[channel * 9 * channels..][..9 * channels];

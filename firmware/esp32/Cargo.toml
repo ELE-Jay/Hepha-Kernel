@@ -13,6 +13,8 @@ critical-section = { version = "=1.2.0", optional = true }
 tinyml-replay = []
 smp-replay = ["dep:critical-section", "tinyml-replay"]
 pipeline-rx = ["smp-replay"]
+phase2-sweep = ["pipeline-rx"]
+phase2-migrate = ["phase2-sweep"]
 
 [[bin]]
 name = "hepha-esp32-tinyml"

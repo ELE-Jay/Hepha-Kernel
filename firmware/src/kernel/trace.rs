@@ -7,7 +7,11 @@ use super::Thread;
 
 const WORDS: usize = 3;
 const HEADER: usize = 4;
-const CAPACITY: usize = if cfg!(feature = "sensor-replay") {
+const CAPACITY: usize = if cfg!(feature = "phase2-resources") {
+    6400
+} else if cfg!(feature = "phase2-unified") {
+    5760
+} else if cfg!(feature = "sensor-replay") {
     1472
 } else if cfg!(feature = "vision-replay") {
     512
@@ -39,6 +43,12 @@ pub enum Kind {
     IrqExit = 17,
     OperatorBegin = 18,
     OperatorEnd = 19,
+    EarlyExit = 20,
+    SuspendInference = 21,
+    ResumeInference = 22,
+    CancelInference = 23,
+    #[cfg(feature = "phase2-resources")]
+    SensorSample = 24,
 }
 
 #[used]

@@ -40,6 +40,27 @@ test = false
 bench = false
 
 [[bin]]
+name = "hepha-phase2-f407"
+path = "phase2_exit.rs"
+required-features = ["phase2-exit"]
+test = false
+bench = false
+
+[[bin]]
+name = "hepha-resume-f407"
+path = "phase2_resume.rs"
+required-features = ["phase2-resume"]
+test = false
+bench = false
+
+[[bin]]
+name = "hepha-unified-f407"
+path = "phase2_unified.rs"
+required-features = ["phase2-unified"]
+test = false
+bench = false
+
+[[bin]]
 name = "hepha-sensors-f407"
 path = "sensor_replay.rs"
 required-features = ["sensor-replay"]
@@ -57,6 +78,10 @@ bench = false
 tinyml-replay = []
 mpu-checks = []
 coordination = []
+phase2-exit = ["coordination"]
+phase2-resume = ["phase2-exit"]
+phase2-unified = ["phase2-exit"]
+phase2-resources = ["phase2-unified"]
 sensor-replay = ["coordination"]
 sensor-stages = ["sensor-replay"]
 sensor-flash = ["sensor-replay"]

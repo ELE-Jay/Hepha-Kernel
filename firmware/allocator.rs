@@ -5,6 +5,11 @@ use core::alloc::{GlobalAlloc, Layout};
 use core::cell::RefCell;
 use core::ptr::{self, NonNull};
 use cortex_m::interrupt::{self, Mutex};
+#[cfg(feature = "phase2-resources")]
+use core::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+
+#[cfg(feature = "phase2-resources")]
+static HIGH: AtomicUsize = AtomicUsize::new(0);
 
 struct KernelHeap(Mutex<RefCell<Heap<16>>>);
 
@@ -12,8 +17,11 @@ struct KernelHeap(Mutex<RefCell<Heap<16>>>);
 unsafe impl GlobalAlloc for KernelHeap {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         interrupt::free(|cs| {
-            self.0.borrow(cs).borrow_mut().alloc(layout)
-                .map_or(ptr::null_mut(), NonNull::as_ptr)
+            let mut heap = self.0.borrow(cs).borrow_mut();
+            let address = heap.alloc(layout).map_or(ptr::null_mut(), NonNull::as_ptr);
+            #[cfg(feature = "phase2-resources")]
+            HIGH.fetch_max(heap.stats_alloc_actual(), Relaxed);
+            address
         })
     }
 
@@ -38,4 +46,12 @@ pub fn init_heap() {
     let start = (&raw mut __rust_heap_start) as usize;
     let end = (&raw mut __rust_heap_end) as usize;
     interrupt::free(|cs| unsafe { HEAP.0.borrow(cs).borrow_mut().init(start, end - start) });
+}
+
+#[cfg(feature = "phase2-resources")]
+pub fn occupancy() -> (usize, usize, usize) {
+    interrupt::free(|cs| {
+        let heap = HEAP.0.borrow(cs).borrow();
+        (heap.stats_alloc_actual(), HIGH.load(Relaxed), heap.stats_total_bytes())
+    })
 }

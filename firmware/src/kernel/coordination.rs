@@ -3,7 +3,8 @@
 use core::cell::RefCell;
 use cortex_m::{asm, interrupt::Mutex, peripheral::{DWT, SCB, scb::VectActive}};
 
-use super::{Thread, arch, locked, require_task, scheduler::CAPACITY, trace};
+use super::{Thread, arch, inference::{Continuation, Execution, Plan, Status}, locked, require_task,
+           scheduler::CAPACITY, trace, user};
 
 const MAX_INTERVAL: u32 = (i32::MAX as u32) / 8;
 
@@ -67,6 +68,7 @@ pub enum Error {
     Ownership,
     Stage,
     Dependency,
+    DeadlineMissed,
 }
 
 #[derive(Clone, Copy)]
@@ -97,6 +99,24 @@ pub struct Checkpoint {
 }
 
 #[derive(Clone, Copy)]
+pub struct InferenceCheckpoint {
+    pub measurement: Checkpoint,
+    pub status: Status,
+    pub elapsed_cycles: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ResumeToken {
+    ticket: Ticket,
+    continuation: Continuation,
+}
+
+pub struct Suspension {
+    pub token: ResumeToken,
+    pub save_cycles: u32,
+}
+
+#[derive(Clone, Copy)]
 struct Job {
     ticket: Ticket,
     request: Request,
@@ -108,6 +128,7 @@ struct Job {
     cpu: u32,
     bytes: u16,
     has_handed_off: bool,
+    execution: Option<Execution>,
 }
 
 impl Job {
@@ -173,16 +194,28 @@ pub fn configure(platform: Platform) {
 /// Register from the privileged release task, before posting the worker's mailbox.
 pub fn release(worker: Thread, request: Request) -> Result<Ticket, Error> {
     require_task();
-    admit(worker, request)
+    admit(worker, request, None)
 }
 
 /// Bind a hardware release before making its worker ready.
 pub fn release_from_interrupt(worker: Thread, request: Request) -> Result<Ticket, Error> {
     assert_ne!(SCB::vect_active(), VectActive::ThreadMode);
-    admit(worker, request)
+    admit(worker, request, None)
 }
 
-fn admit(worker: Thread, mut request: Request) -> Result<Ticket, Error> {
+/// Bind the application's immutable quality requirements before admission.
+pub fn release_inference(worker: Thread, request: Request, plan: Plan) -> Result<Ticket, Error> {
+    if user::unprivileged() {
+        return Err(Error::Ownership);
+    }
+    require_task();
+    if !matches!(request.work, Work::Inference { .. }) {
+        return Err(Error::Invalid);
+    }
+    admit(worker, request, Some(Execution::admit(plan).map_err(|_| Error::Invalid)?))
+}
+
+fn admit(worker: Thread, mut request: Request, execution: Option<Execution>) -> Result<Ticket, Error> {
     if request.id == 0 || request.deadline_cycles == 0 || request.deadline_cycles > MAX_INTERVAL
         || request.cpu_budget_cycles > MAX_INTERVAL
     {
@@ -216,7 +249,8 @@ fn admit(worker: Thread, mut request: Request) -> Result<Ticket, Error> {
         let ticket = Ticket { owner: worker, generation: slot.generation };
         slot.job = Some(Job {
             ticket, released: now(), request, stage: 0, units: 0, stage_started: None,
-            observed: 0, cpu: request.cpu_budget_cycles, bytes: request.result_bytes, has_handed_off: false,
+            observed: 0, cpu: request.cpu_budget_cycles, bytes: request.result_bytes,
+            has_handed_off: false, execution,
         });
         trace::task(trace::Kind::Release, worker, request.id);
         Ok(ticket)
@@ -224,6 +258,9 @@ fn admit(worker: Thread, mut request: Request) -> Result<Ticket, Error> {
 }
 
 pub fn begin(ticket: Ticket, stage: u16) -> Result<(), Error> {
+    if user::unprivileged() {
+        return Err(Error::Ownership);
+    }
     require_task();
     locked(|scheduler, cs| {
         let thread = scheduler.running().ok_or(Error::Ownership)?;
@@ -235,13 +272,179 @@ pub fn begin(ticket: Ticket, stage: u16) -> Result<(), Error> {
         if job.stage_started.is_some() || job.stage != stage {
             return Err(Error::Stage);
         }
-        job.stage_started = Some(now());
+        let stamp = now();
+        let expired = job.deadline_left(stamp) < 0;
+        if let Some(execution) = &mut job.execution {
+            if execution.start(expired).map_err(|_| Error::Stage)? == Status::DeadlineMissed {
+                job.cpu = 0;
+                job.bytes = 0;
+                return Err(Error::DeadlineMissed);
+            }
+        }
+        job.stage_started = Some(stamp);
         trace::task(trace::Kind::StageBegin, thread, u32::from(stage));
         Ok(())
     })
 }
 
 pub fn checkpoint(ticket: Ticket, progress: Progress) -> Result<Checkpoint, Error> {
+    record_checkpoint(ticket, progress, None).map(|(result, _)| result)
+}
+
+pub fn inference_checkpoint(
+    ticket: Ticket, progress: Progress, exit_margin: Option<u32>,
+) -> Result<InferenceCheckpoint, Error> {
+    let (measurement, execution) = record_checkpoint(ticket, progress, Some(exit_margin))?;
+    let execution = execution.ok_or(Error::Invalid)?;
+    Ok(InferenceCheckpoint { measurement, status: execution.status,
+                             elapsed_cycles: execution.elapsed_cycles })
+}
+
+/// Save a completed unit and offer a bounded slot to a ready peer.
+pub fn suspend_for_ready(ticket: Ticket, continuation: Continuation)
+    -> Result<Option<Suspension>, Error>
+{
+    suspend(ticket, continuation, false)
+}
+
+/// Offer the ready peer a slot when its urgent work benefits the combined plan.
+pub fn consider_suspension(ticket: Ticket, continuation: Continuation)
+    -> Result<Option<Suspension>, Error>
+{
+    suspend(ticket, continuation, true)
+}
+
+fn suspend(ticket: Ticket, continuation: Continuation, automatic: bool)
+    -> Result<Option<Suspension>, Error>
+{
+    if user::unprivileged() {
+        return Err(Error::Ownership);
+    }
+    require_task();
+    let started = now();
+    let saved = locked(|scheduler, cs| {
+        let thread = scheduler.running().ok_or(Error::Ownership)?;
+        let peer = scheduler.coordination_successor();
+        let mut state = STATE.borrow(cs).borrow_mut();
+        let current = *task_job(&mut state, thread, ticket)?;
+        let stamp = now();
+        if current.deadline_left(stamp) < 0 {
+            return Err(Error::DeadlineMissed);
+        }
+        let mut execution = current.execution.ok_or(Error::Invalid)?;
+        execution.suspend(continuation).map_err(|_| Error::Stage)?;
+        let Some(peer) = peer else { return Ok(None) };
+        let ticks = if automatic {
+            if current.request.policy != Policy::StageAware {
+                return Ok(None);
+            }
+            let Some(next) = state.slots[peer.index()].job else { return Ok(None) };
+            let platform = state.platform.ok_or(Error::Invalid)?;
+            let window = next.cpu.saturating_add(platform.handoff_cost_cycles)
+                .div_ceil(platform.cycles_per_tick) + 1;
+            if next.request.depends_on.is_some() || next.stage_started.is_some()
+                || window > u32::from(platform.maximum_handoff_ticks)
+                || !prefer_peer(stamp, state.wire_delay(stamp), platform, current, next)
+            {
+                return Ok(None);
+            }
+            window as u8
+        } else {
+            2
+        };
+        if !scheduler.offer_handoff_for(peer, ticks) {
+            return Ok(None);
+        }
+        state.slots[thread.index()].job.as_mut().unwrap().execution = Some(execution);
+        trace::task(trace::Kind::SuspendInference, thread, u32::from(continuation.completed_units));
+        trace::task(trace::Kind::Handoff, thread, peer.index() as u32);
+        let save_cycles = now().wrapping_sub(started);
+        arch::request_switch();
+        Ok(Some(Suspension { token: ResumeToken { ticket, continuation }, save_cycles }))
+    });
+    asm::isb();
+    saved
+}
+
+/// Consume the suspended unit belonging to the current task and workspace.
+pub fn resume(saved: ResumeToken, continuation: Continuation) -> Result<Status, Error> {
+    if user::unprivileged() {
+        return Err(Error::Ownership);
+    }
+    require_task();
+    if saved.continuation != continuation {
+        return Err(Error::Stage);
+    }
+    locked(|scheduler, cs| {
+        let thread = scheduler.running().ok_or(Error::Ownership)?;
+        let mut state = STATE.borrow(cs).borrow_mut();
+        let job = task_job(&mut state, thread, saved.ticket)?;
+        let expired = job.deadline_left(now()) < 0;
+        let execution = job.execution.as_mut().ok_or(Error::Invalid)?;
+        let status = execution.resume(continuation, expired).map_err(|_| Error::Stage)?;
+        if status == Status::DeadlineMissed {
+            job.cpu = 0;
+            job.bytes = 0;
+        }
+        trace::task(trace::Kind::ResumeInference, thread, u32::from(continuation.completed_units));
+        Ok(status)
+    })
+}
+
+pub fn cancel(ticket: Ticket) -> Result<(), Error> {
+    if user::unprivileged() {
+        return Err(Error::Ownership);
+    }
+    require_task();
+    locked(|scheduler, cs| {
+        let thread = scheduler.running().ok_or(Error::Ownership)?;
+        let mut state = STATE.borrow(cs).borrow_mut();
+        let job = task_job(&mut state, thread, ticket)?;
+        let execution = job.execution.as_mut().ok_or(Error::Invalid)?;
+        execution.cancel().map_err(|_| Error::Stage)?;
+        job.stage_started = None;
+        job.cpu = 0;
+        job.bytes = 0;
+        trace::task(trace::Kind::CancelInference, thread, job.request.id);
+        Ok(())
+    })
+}
+
+pub(super) fn retire_owner(thread: Thread) {
+    cortex_m::interrupt::free(|cs| {
+        let mut state = STATE.borrow(cs).borrow_mut();
+        if let Some(job) = state.slots[thread.index()].job.take() {
+            trace::task(trace::Kind::CancelInference, thread, job.request.id);
+            cancel_unrunnable_dependents(&mut state);
+        }
+    });
+}
+
+fn cancel_unrunnable_dependents(state: &mut State) {
+    // Admission requires an already active predecessor, so the graph is acyclic.
+    for _ in 0..CAPACITY {
+        let mut removed = false;
+        for slot in 0..CAPACITY {
+            let Some(job) = state.slots[slot].job else { continue };
+            let Some(source) = job.request.depends_on else { continue };
+            if !state.slots[source.owner.index()].job.is_some_and(|job| job.ticket == source) {
+                state.slots[slot].job = None;
+                trace::task(trace::Kind::CancelInference, job.ticket.owner, job.request.id);
+                removed = true;
+            }
+        }
+        if !removed {
+            break;
+        }
+    }
+}
+
+fn record_checkpoint(
+    ticket: Ticket, progress: Progress, exit_report: Option<Option<u32>>,
+) -> Result<(Checkpoint, Option<Execution>), Error> {
+    if user::unprivileged() {
+        return Err(Error::Ownership);
+    }
     require_task();
     let result = locked(|scheduler, cs| {
         let thread = scheduler.running().ok_or(Error::Ownership)?;
@@ -254,15 +457,26 @@ pub fn checkpoint(ticket: Ticket, progress: Progress) -> Result<Checkpoint, Erro
                 || progress.remaining_cpu_cycles > job.cpu
                 || progress.pending_result_bytes > job.request.result_bytes
                 || job.stage == u16::MAX
+                || job.execution.is_some() != exit_report.is_some()
             {
                 return Err(Error::Stage);
             }
+            let observed = stamp.wrapping_sub(started);
+            let expired = job.deadline_left(stamp) < 0;
+            if let (Some(execution), Some(margin)) = (&mut job.execution, exit_report) {
+                let status = execution.checkpoint(progress.completed_units, margin, observed, expired)
+                    .map_err(|_| Error::Stage)?;
+                if status == Status::EarlyExited {
+                    trace::task(trace::Kind::EarlyExit, thread, u32::from(progress.completed_units));
+                }
+            }
+            let terminal = job.execution.is_some_and(|execution| execution.status.terminal());
             job.stage_started = None;
             job.stage += 1;
             job.units = progress.completed_units;
-            job.observed = stamp.wrapping_sub(started);
-            job.cpu = progress.remaining_cpu_cycles;
-            job.bytes = progress.pending_result_bytes;
+            job.observed = observed;
+            job.cpu = if terminal { 0 } else { progress.remaining_cpu_cycles };
+            job.bytes = if terminal { 0 } else { progress.pending_result_bytes };
             *job
         };
         trace::task(trace::Kind::StageEnd, thread, u32::from(progress.stage));
@@ -271,10 +485,10 @@ pub fn checkpoint(ticket: Ticket, progress: Progress) -> Result<Checkpoint, Erro
             || !matches!(current.request.work, Work::Inference { .. })
             || !matches!(progress.boundary, Boundary::MayHandoff) || current.cpu == 0
         {
-            return Ok(outcome);
+            return Ok((outcome, current.execution));
         }
-        let Some(peer) = scheduler.coordination_successor() else { return Ok(outcome) };
-        let Some(next) = state.slots[peer.index()].job else { return Ok(outcome) };
+        let Some(peer) = scheduler.coordination_successor() else { return Ok((outcome, current.execution)) };
+        let Some(next) = state.slots[peer.index()].job else { return Ok((outcome, current.execution)) };
         let platform = state.platform.expect("configured platform");
         let window = next.cpu.saturating_add(platform.handoff_cost_cycles)
             .div_ceil(platform.cycles_per_tick) + 1;
@@ -288,33 +502,42 @@ pub fn checkpoint(ticket: Ticket, progress: Progress) -> Result<Checkpoint, Erro
             arch::request_switch();
             outcome.handed_to = Some(peer);
         }
-        Ok(outcome)
+        Ok((outcome, current.execution))
     });
     asm::isb();
     result
 }
 
 pub fn finish(ticket: Ticket) -> Result<(), Error> {
+    if user::unprivileged() {
+        return Err(Error::Ownership);
+    }
     require_task();
     locked(|scheduler, cs| {
         let thread = scheduler.running().ok_or(Error::Ownership)?;
         let mut state = STATE.borrow(cs).borrow_mut();
         let job = task_job(&mut state, thread, ticket)?;
-        if job.stage_started.is_some() || job.stage == 0 || job.cpu != 0 || job.bytes != 0
+        let finished = job.execution.map_or(job.stage != 0, |e| e.status.terminal());
+        if job.stage_started.is_some() || !finished || job.cpu != 0 || job.bytes != 0
             || job.request.depends_on.is_some()
         {
             return Err(Error::Stage);
         }
+        let success = job.execution.map_or(true, |e| e.status.succeeded());
         trace::task(trace::Kind::Finish, thread, job.request.id);
         let slot = &mut state.slots[thread.index()];
         slot.job = None;
-        slot.last_completed = Some(ticket);
-        for successor in &mut state.slots {
-            if let Some(job) = successor.job.as_mut() {
-                if job.request.depends_on == Some(ticket) {
-                    job.request.depends_on = None;
+        if success {
+            slot.last_completed = Some(ticket);
+            for successor in &mut state.slots {
+                if let Some(job) = successor.job.as_mut() {
+                    if job.request.depends_on == Some(ticket) {
+                        job.request.depends_on = None;
+                    }
                 }
             }
+        } else {
+            cancel_unrunnable_dependents(&mut state);
         }
         Ok(())
     })

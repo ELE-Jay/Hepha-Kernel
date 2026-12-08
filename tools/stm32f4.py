@@ -5,10 +5,12 @@ from datetime import datetime
 import fcntl
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
-from tempfile import gettempdir
+from tempfile import TemporaryDirectory, gettempdir
 
 
 FLASH = 0x08000000
@@ -115,18 +117,37 @@ def record_reference(output, lock):
 
 
 @contextmanager
-def board_session(root, original, chip, lock):
+def board_session(root, original, chip, lock, verified_backup=None, writes_flash=True):
     session = root / ("connection-" + datetime.now().strftime("%Y%m%d-%H%M%S-%f"))
+
+    def snapshot(name):
+        dest = session / (name + ".bin")
+        if verified_backup is None:
+            return read_flash(dest, chip)
+        require(verified_backup.stat().st_size == FLASH_BYTES and sha(verified_backup) == original,
+                "The persistent comparison backup differs")
+        # Obtain a fresh hardware readback. Once it matches byte for byte,
+        # the retained file can reference the existing persistent copy.
+        with TemporaryDirectory(prefix="hepha-readback-") as tmp:
+            captured = Path(tmp) / dest.name
+            digest = read_flash(captured, chip)
+            shutil.copyfile(captured.with_suffix(".log"), dest.with_suffix(".log"))
+            require(digest == original and captured.read_bytes() == verified_backup.read_bytes(),
+                    "Live Flash differs from the persistent backup")
+        os.link(verified_backup, dest)
+        return digest
+
     with board_lock(lock):
         session.mkdir()
         require(identity(session / "identify.log") == chip, "Board differs from the reference")
         freeze(root / "chip.json", chip)
         backup = session / "before.bin"
-        require(read_flash(backup, chip) == original, "Existing flash differs from the reference")
+        require(snapshot("before") == original, "Existing flash differs from the reference")
         try:
             yield
         finally:
             require(sha(backup) == original, "Backup digest differs")
-            program(backup, root / "restore.log", chip)
-            require(read_flash(session / "after.bin", chip) == original, "Restored flash differs")
+            if writes_flash:
+                program(backup, root / "restore.log", chip)
+            require(snapshot("after") == original, "Restored flash differs")
             freeze(session / "restored.json", dict(flash_sha256=original, original_reset_run=True))

@@ -17,6 +17,9 @@ fn main() {
     println!("cargo:rerun-if-changed=memory.x");
     println!("cargo:rustc-link-search={}", out.display());
     println!("cargo:rustc-link-arg=--nmagic");
+    if env::var_os("CARGO_FEATURE_PHASE2_RESOURCES").is_some() {
+        println!("cargo:rustc-link-arg=--defsym=HEPHA_RESOURCE_LAYOUT=1");
+    }
     if env::var_os("CARGO_FEATURE_SENSOR_REPLAY").is_some() {
         println!("cargo:rustc-link-arg=--defsym=HEPHA_SENSOR_REPLAY=1");
         if env::var_os("CARGO_FEATURE_SENSOR_FLASH").is_none() {
@@ -34,6 +37,7 @@ fn main() {
     println!("cargo:rerun-if-env-changed=HEPHA_TINYML_DIR");
     println!("cargo:rerun-if-env-changed=HEPHA_SENSOR_REPLAY_DIR");
     println!("cargo:rerun-if-env-changed=HEPHA_VISION_REPLAY_DIR");
+    println!("cargo:rerun-if-env-changed=HEPHA_PHASE2_EXIT_DIR");
 
     if let Ok(dir) = env::var("HEPHA_GUEST_DIR") {
         let dir = PathBuf::from(dir);
@@ -68,5 +72,13 @@ fn main() {
     if env::var_os("CARGO_FEATURE_VISION_REPLAY").is_some() {
         let dir = env::var_os("HEPHA_VISION_REPLAY_DIR").expect("prepare the archived NNoM engine");
         link_archive_inputs(PathBuf::from(dir));
+    }
+    if env::var_os("CARGO_FEATURE_PHASE2_EXIT").is_some() {
+        let dir = PathBuf::from(env::var_os("HEPHA_PHASE2_EXIT_DIR").expect("prepare the frozen exit inputs"));
+        for name in ["mnist-weights.bin", "mnist-exit-head.bin", "phase2-images.bin", "phase2-margin.bin"] {
+            let file = dir.join(name);
+            println!("cargo:rerun-if-changed={}", file.display());
+            fs::copy(file, out.join(name)).unwrap();
+        }
     }
 }

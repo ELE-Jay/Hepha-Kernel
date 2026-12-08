@@ -25,6 +25,13 @@ SEEDS = 8
 RUNS = 4 * SEEDS
 IMAGES = ("bootloader.bin", "partitions.bin", "application.bin", "hepha-esp32.elf")
 PREFIX = b"HEPHA ESP32 "
+SWEEP_MODELS = (1, 1, 2, 2, 3, 2, 3)
+SWEEP_OS_TASKS = (1, 2, 1, 2, 2, 2, 2)
+MIGRATION_MODES = ("fixed-pro", "fixed-app", "dynamic")
+SWEEP_INPUTS = {
+    "image": ("mnist-weights.bin", "mnist-exit-head.bin", "phase2-images.bin", "phase2-margin.bin"),
+    "speech": ("speech-parameters.bin", "speech-inputs.bin", "speech-margin.bin"),
+}
 
 
 def commands(args, log, *command, baud=None):
@@ -73,12 +80,13 @@ def backup_flash(args, original):
     return checksum
 
 
-def command_frame(trial):
+def command_frame(trial, sweep=False):
     threshold = 24 if trial % 2 == 0 else 40
-    return f"RX{trial}{threshold}!\r\n".encode()
+    return b"".join(f"RX{trial}{threshold + i*2}!\r\n".encode()
+                    for i in range(3 if sweep and trial == 5 else 1))
 
 
-def capture(port, output, pipeline_rx=False):
+def capture(port, output, pipeline_rx=False, sweep=False, migrate=False):
     import serial
 
     device = serial.Serial(port=None, baudrate=115200, timeout=0.10)
@@ -100,8 +108,9 @@ def capture(port, output, pipeline_rx=False):
                 file.write(block)
                 if pipeline_rx and block.startswith(PREFIX + b"REQUEST "):
                     trial = int(block[len(PREFIX) + 8:].strip())
-                    require(trial == requests < 8, "Unregistered serial input request")
-                    device.write(command_frame(trial))
+                    require(trial == requests < (6 if migrate else len(SWEEP_MODELS) if sweep else 8),
+                            "Unregistered serial input request")
+                    device.write(command_frame(trial, sweep))
                     requests += 1
                 end = (end + block)[-2048:]
                 if PREFIX + b"DONE " in end or PREFIX + b"FAIL" in end:
@@ -260,11 +269,26 @@ def verify_smp(path, expected, freertos=False):
     return results, evidence
 
 
-def verify_pipeline(path, expected, pipeline_rx=False, freertos=False):
+def sweep_oracles(image, speech):
+    expected, checksums = {}, {}
+    for kind, path in (("image", image), ("speech", speech)):
+        assets = read(path / "assets.json")
+        names = (*SWEEP_INPUTS[kind], "oracle.json")
+        require(all(sha(path / name) == assets[name] for name in names),
+                f"Frozen {kind} fixture differs")
+        checksums[kind] = dict(assets=sha(path / "assets.json"),
+                               files={name: assets[name] for name in names})
+        expected[kind] = read(path / "oracle.json")["records"]
+    return expected, checksums
+
+
+def verify_pipeline(path, expected, pipeline_rx=False, freertos=False, sweep=False, migrate=False):
     header, footer = None, None
     flows, trace, frames = [], [], []
-    receive = {}
-    startup = b"FREERTOS-FLOW " if freertos else b"PIPELINE "
+    receive, moves, tx_cores = {}, {}, {}
+    startup = b"MIGRATE " if migrate else b"PHASE2 " if sweep else b"FREERTOS-FLOW " if freertos else b"PIPELINE "
+    models = (3,) * 6 if migrate else SWEEP_MODELS if sweep else tuple(2 + ((t ^ t//2) & 1) for t in range(8))
+    jobs = sum(models)
     for line in path.read_bytes().splitlines():
         if line.startswith(PREFIX + startup):
             require(header is None, "Duplicate pipeline startup record")
@@ -277,6 +301,14 @@ def verify_pipeline(path, expected, pipeline_rx=False, freertos=False):
             receive[trial] = at
         elif line.startswith(PREFIX + b"SWITCH "):
             trace.append(tuple(map(int, line[len(PREFIX) + 7:].split())))
+        elif migrate and line.startswith(PREFIX + b"MOVE "):
+            trial, flight, released = map(int, line[len(PREFIX) + 5:].split())
+            require(trial not in moves, "Duplicate migration witness")
+            moves[trial] = (flight, released)
+        elif migrate and line.startswith(PREFIX + b"TXCORE "):
+            trial, model, core = map(int, line[len(PREFIX) + 7:].split())
+            require((trial, model) not in tx_cores and core in (0, 1), "Invalid UART core witness")
+            tx_cores[trial, model] = core
         elif line.startswith(PREFIX + b"DONE "):
             footer = line[len(PREFIX):]
         elif len(line) == 6 and line.startswith(b"P") and line.endswith(b"!"):
@@ -288,48 +320,106 @@ def verify_pipeline(path, expected, pipeline_rx=False, freertos=False):
     else:
         valid_header = (header and len(header) == 6 and header[:2] == (240_000_000, 1000)
                         and min(header[2:4]) > 0 and header[4:] == (len(trace), 0))
-    require(valid_header and footer == b"DONE 20"
-            and len(flows) == len(frames) == 20, "Pipeline evidence is incomplete")
-    require(set(receive) == (set(range(8)) if pipeline_rx else set()), "Wrong number of UART RX commands")
-    expected_jobs = [(trial, j) for trial in range(8) for j in range(2 + ((trial ^ trial//2) & 1))]
+    require(valid_header and footer == f"DONE {jobs}".encode()
+            and len(flows) == len(frames) == jobs, "Pipeline evidence is incomplete")
+    require(set(receive) == (set(range(len(models))) if pipeline_rx else set()),
+            "Wrong number of UART RX commands")
+    expected_jobs = [(trial, j) for trial, count in enumerate(models) for j in range(count)]
+    if migrate:
+        require(set(moves) == set(range(len(models))) and set(tx_cores) == set(expected_jobs),
+                "Missing migration or UART worker witnesses")
     inputs = list(expected.values())
     results = []
     require([(line[0], line[1]) for line in flows] == expected_jobs, "Missing or duplicate pipeline job")
     for row in flows:
         trial, model, release, began, end, label, digest, margin, core, decision, control, tx, tc, seq = row
         bank = int(model == 1)
-        index = trial // 2 + int(model == 2)
-        require((label, digest, margin) == inputs[bank][index] and core == bank,
+        expected_core, began_core = bank, bank
+        if migrate:
+            phase = trial // 3
+            mode = MIGRATION_MODES[(trial + phase) % 3]
+            flight, a_release = moves[trial]
+            require((not flight or mode == "dynamic") and release <= a_release,
+                    "Unexpected migration or camera release time")
+            if model == 0:
+                require(a_release <= began and (a_release-release >= 89_000 if phase else a_release-release < 1000),
+                        "Camera A release phase differs")
+            elif model == 2:
+                began_core = int(mode == "fixed-app")
+                expected_core = int(began_core or bool(flight))
+        if sweep or migrate:
+            sample = expected["speech" if bank else "image"][(phase if migrate else trial) + int(model == 2)]
+            early = sample["eligible"] and (model == 0 or model == 1 and trial != 6)
+            prediction = tuple(sample["early" if early else "full"])
+            require(label == sample["label"], "Sweep result failed label verification")
+        else:
+            index = trial // 2 + int(model == 2)
+            prediction = inputs[bank][index]
+        require((label, digest, margin) == prediction and core == expected_core,
                 "Pipeline output or physical core differs")
-        threshold = (24 if trial % 2 == 0 else 40) if pipeline_rx else 32
+        threshold = int(command_frame(trial, sweep)[-5:-3]) if pipeline_rx else 32
         require(decision == label | (128 if margin < threshold else 0)
                 and 1 <= seq <= len(frames) and frames[seq-1] == f"P{trial}{model}{decision:02x}!".encode()
                 and release <= began < end <= control <= tx < tc and tc-tx >= 670,
                 "Pipeline dependency or physical UART frame does not match")
         results.append(dict(trial=trial, model=model, core=core, release=release, inference_start=began,
                             inference_end=end, control=control, tx_start=tx, wire_complete=tc,
-                            sequence=seq, models=2 + ((trial ^ trial//2) & 1)))
+                            sequence=seq, models=models[trial]))
         if pipeline_rx:
             require(release < receive[trial] <= control, "UART packet was not consumed before the decision")
             results[-1]["rx_read_complete" if freertos else "rx_irq"] = receive[trial]
+        if sweep or migrate:
+            deadline = {0: 175_000, 1: 40_000}.get(model, 350_000) if trial == 6 else 350_000
+            if trial == 6 and model == 2:
+                require(began - release >= 11_000, "Delayed camera started before its release")
+            results[-1].update(workload=f"W{trial+1}", os_tasks=2 if migrate else SWEEP_OS_TASKS[trial],
+                               early_exit=early, model_on_time=end-release <= deadline,
+                               uart_on_time=tc-max(end, receive[trial]) <= 20_000,
+                               uart_response_us=tc-max(end, receive[trial]))
+        if migrate:
+            results[-1].update(policy=mode, phase="staggered" if phase else "simultaneous",
+                               model_start_core=began_core, uart_core=tx_cores[trial, model],
+                               camera_a_release=a_release,
+                               migration_us=flight-1 if model == 2 and flight else None)
     sent = sorted(results, key=lambda r: r["sequence"])
-    require([r["sequence"] for r in sent] == list(range(1, 21)) and all(
+    require([r["sequence"] for r in sent] == list(range(1, jobs+1)) and all(
         a["wire_complete"] <= b["tx_start"] for a, b in zip(sent, sent[1:])),
         "Pipeline UART transmissions overlap or have inconsistent sequence numbers")
     if freertos:
         return results, dict(observation="model start/end, task core, RX read completion and UART endpoint")
     require(all(a[0] <= b[0] for a, b in zip(trace, trace[1:])), "Mixed pipeline trace is unordered")
     for r in results:
-        slot = 0 if r["model"] == 1 else 3 if r["model"] == 0 else 4
+        began_core = r.get("model_start_core", r["core"])
+        slot = 0 if r["model"] == 1 else 3 if r["model"] == 0 else 1 if began_core else 4
         actual = [thread for t, cpu, event, thread in trace
-                  if event == 1 and cpu == r["core"] and t <= r["inference_start"]]
+                  if event == 1 and cpu == began_core and t <= r["inference_start"]]
         require(actual and actual[-1] == slot, "Native inference dispatch differs")
+        if sweep or migrate:
+            exits = [t for t, cpu, event, thread in trace if event == 3 and cpu == r["core"]
+                     and thread == slot and r["inference_start"] <= t <= r["inference_end"]]
+            tx = [thread for t, cpu, event, thread in trace
+                  if event == 1 and cpu == r.get("uart_core", 0) and t <= r["tx_start"]]
+            require(len(exits) == int(r["early_exit"])
+                    and tx and tx[-1] == (1 if r["os_tasks"] == 1 else 2),
+                    "Exit or UART dispatch trace disagrees with the workload")
+        if migrate and r["model"] == 2:
+            stages = [(t, cpu, kind, thread) for t, cpu, kind, thread in trace
+                      if kind in (4, 5) and r["inference_start"] <= t <= r["inference_end"]]
+            if r["migration_us"] is None:
+                require(not stages, "Unexpected checkpoint transfer trace")
+            else:
+                require([stage[1:] for stage in stages] == [(0, 4, 4), (1, 5, 1)]
+                        and 0 <= stages[1][0]-stages[0][0] <= r["migration_us"] + 2
+                        and any(stages[0][0] <= t <= stages[1][0] and cpu == 1 and kind == 1 and thread == 1
+                                for t, cpu, kind, thread in trace), "No exclusive cross-core continuation")
+                r["suspended_at_us"], r["resumed_at_us"] = stages[0][0], stages[1][0]
     return results, dict(pro_ipis=header[2], app_ipis=header[3], events=[list(e) for e in trace])
 
 
-def verify_run(raw, expected, smp=False, freertos=False, pipeline=False, pipeline_rx=False):
+def verify_run(raw, expected, smp=False, freertos=False, pipeline=False, pipeline_rx=False,
+               sweep=False, migrate=False):
     if pipeline:
-        return verify_pipeline(raw, expected, pipeline_rx, freertos)
+        return verify_pipeline(raw, expected, pipeline_rx, freertos, sweep, migrate)
     if smp:
         return verify_smp(raw, expected, freertos)
     return (verify_tinyml(raw, expected) if expected else verify_uart(raw)), None
@@ -348,12 +438,39 @@ def replay(build, output, expected, oracle_hashes):
         raw = output / f"reset-{reset}.uart"
         require(sha(raw) == read(raw.with_suffix(".json"))["sha256"], "ESP32 serial capture hash differs")
         verified, trace = verify_run(raw, expected, plan.get("smp", False), plan.get("freertos", False),
-                                     plan.get("pipeline", False), plan.get("pipeline_rx", False))
+                                     plan.get("pipeline", False), plan.get("pipeline_rx", False),
+                                     plan.get("phase2_sweep", False), plan.get("phase2_migrate", False))
         rows.extend(dict(row, reset=reset) for row in verified)
         if trace is not None:
             traces[str(reset)] = trace
     result = dict(resets=plan["resets"], core="PRO", cpu_hz=240_000_000)
-    if plan.get("pipeline"):
+    if plan.get("phase2_migrate"):
+        groups = {}
+        for phase in ("simultaneous", "staggered"):
+            groups[phase] = {}
+            for mode in MIGRATION_MODES:
+                windows = [[r for r in rows if r["reset"] == reset and r["phase"] == phase and r["policy"] == mode]
+                           for reset in range(1, plan["resets"]+1)]
+                moved = [r["migration_us"] for w in windows for r in w if r["migration_us"] is not None]
+                groups[phase][mode] = dict(windows=len(windows), migrations=len(moved), migration_us=moved,
+                    app_uart_frames=sum(r["uart_core"] for w in windows for r in w),
+                    joint_on_time=sum(all(r["model_on_time"] and r["uart_on_time"] for r in w) for w in windows),
+                    median_completion_us=median(max(r["wire_complete"]-r["release"] for r in w) for w in windows))
+        result = dict(resets=plan["resets"], clock_hz=240_000_000, frames=len(rows), phases=groups)
+        freeze(output / "dispatch-traces.json", traces)
+    elif plan.get("phase2_sweep"):
+        groups = {}
+        for trial, models in enumerate(SWEEP_MODELS):
+            windows = [[r for r in rows if r["trial"] == trial and r["reset"] == reset]
+                       for reset in range(1, plan["resets"]+1)]
+            groups[f"W{trial+1}"] = dict(models=models, os_tasks=SWEEP_OS_TASKS[trial],
+                windows=len(windows), early_exits=sum(r["early_exit"] for w in windows for r in w),
+                joint_on_time=sum(all(r["model_on_time"] and r["uart_on_time"] for r in w) for w in windows),
+                median_completion_us=median(max(r["wire_complete"]-r["release"] for r in w) for w in windows),
+                median_uart_response_us=median(r["uart_response_us"] for w in windows for r in w))
+        result = dict(resets=plan["resets"], clock_hz=240_000_000, frames=len(rows), workloads=groups)
+        freeze(output / "dispatch-traces.json", traces)
+    elif plan.get("pipeline"):
         cases = {}
         for row in rows:
             key = (row["reset"], row["trial"], row["models"])
@@ -387,12 +504,16 @@ def replay(build, output, expected, oracle_hashes):
 
 
 def run(args):
-    expected, oracle_hashes = oracle(args.tinyml_oracles) if args.tinyml_oracles else (None, None)
+    if args.phase2_sweep or args.phase2_migrate:
+        require(args.phase2_images and args.phase2_speech, "Sweep requires both verified fixture sets")
+        expected, oracle_hashes = sweep_oracles(args.phase2_images, args.phase2_speech)
+    else:
+        expected, oracle_hashes = oracle(args.tinyml_oracles) if args.tinyml_oracles else (None, None)
     if args.replay:
         replay(args.build, args.output, expected, oracle_hashes)
         return
     smp = args.smp or args.freertos_smp
-    pipeline_rx = args.pipeline_rx or args.pipeline_freertos
+    pipeline_rx = args.pipeline_rx or args.pipeline_freertos or args.phase2_sweep or args.phase2_migrate
     pipeline = args.pipeline or pipeline_rx
     freertos = args.freertos_smp or args.pipeline_freertos
     require(not (smp or pipeline) or expected, "A multicore run requires the original model oracles")
@@ -415,7 +536,12 @@ def run(args):
         if pipeline:
             plan["pipeline"] = True
         if pipeline_rx:
-            plan.update(pipeline_rx=True, rx_commands_hex=[command_frame(i).hex() for i in range(8)])
+            plan.update(pipeline_rx=True, rx_commands_hex=[command_frame(i, args.phase2_sweep).hex()
+                for i in range(6 if args.phase2_migrate else len(SWEEP_MODELS) if args.phase2_sweep else 8)])
+        if args.phase2_sweep:
+            plan["phase2_sweep"] = True
+        if args.phase2_migrate:
+            plan["phase2_migrate"] = True
         freeze(args.output / "protocol.json", plan)
         try:
             commands(args, args.output / "program.log", "write_flash", "0x1000",
@@ -423,9 +549,10 @@ def run(args):
                      "0x10000", str(args.build / IMAGES[2]))
             for reset in range(1, args.resets + 1):
                 raw = args.output / f"reset-{reset}.uart"
-                capture(args.port, raw, pipeline_rx)
+                capture(args.port, raw, pipeline_rx, args.phase2_sweep, args.phase2_migrate)
                 freeze(raw.with_suffix(".json"), dict(reset=reset, sha256=sha(raw)))
-                verify_run(raw, expected, smp, freertos, pipeline, pipeline_rx)
+                verify_run(raw, expected, smp, freertos, pipeline, pipeline_rx,
+                           args.phase2_sweep, args.phase2_migrate)
         finally:
             # Keep the persistent backup and attempt recovery even if a run fails.
             signal.signal(signal.SIGINT, signal.SIG_IGN)
@@ -448,12 +575,16 @@ if __name__ == "__main__":
     cli.add_argument("--lock", type=Path)
     cli.add_argument("--reuse-backup", type=Path)
     cli.add_argument("--tinyml-oracles", type=Path)
+    cli.add_argument("--phase2-images", type=Path)
+    cli.add_argument("--phase2-speech", type=Path)
     study = cli.add_mutually_exclusive_group()
     study.add_argument("--smp", action="store_true")
     study.add_argument("--freertos-smp", action="store_true")
     study.add_argument("--pipeline", action="store_true")
     study.add_argument("--pipeline-rx", action="store_true")
     study.add_argument("--pipeline-freertos", action="store_true")
+    study.add_argument("--phase2-sweep", action="store_true")
+    study.add_argument("--phase2-migrate", action="store_true")
     cli.add_argument("--flash-baud", type=int, choices=(115200, 230400, 460800), default=460800)
     cli.add_argument("--resets", type=int, default=3, choices=range(1, 4))
     cli.add_argument("--replay", action="store_true")

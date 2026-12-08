@@ -18,6 +18,12 @@ returns to the kernel under the same UART workload.
 [Kernel architecture](docs/HEPHA_RUST_ARCHITECTURE.md) ·
 [Experiment protocol](docs/EXPERIMENT_PROTOCOL.md)
 
+Phase II runs genuine early-exit image and audio models, resumable
+image tiles on STM32F407, and cross-core continuation ownership on
+classic ESP32. The [Phase II report](PHASE2_FINAL_REPORT.md) contains
+the same-board three-RTOS comparison, measured time and allocation
+costs, and the limits of the demonstrated policies.
+
 ## Wasm execution
 
 The [model](firmware/model.rs) is written in Rust. Hepha builds the same
@@ -53,11 +59,13 @@ the dependency versions in [the lockfile](firmware/Cargo.lock).
 
 ## Verify
 
-Run the interpreter, MeldRT, and scheduler unit tests from the project root.
+Run the interpreter, inference lifecycle, MeldRT, and scheduler unit tests
+from the project root.
 
 ```sh
 mkdir -p build
-for source in firmware/src/wasm/mod.rs firmware/src/kernel/meldrt.rs firmware/src/kernel/scheduler.rs
+for source in firmware/src/wasm/mod.rs firmware/src/kernel/inference.rs \
+    firmware/src/kernel/meldrt.rs firmware/src/kernel/scheduler.rs
 do
     rustc --edition 2024 --test "$source" -o build/host-test && build/host-test || exit
 done

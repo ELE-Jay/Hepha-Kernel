@@ -142,6 +142,22 @@ impl Scheduler {
         self.running
     }
 
+    #[cfg(feature = "phase2-resources")]
+    pub(crate) fn stack_ranges(&self) -> [(usize, usize); CAPACITY] {
+        self.tasks.map(|task| (task.stack_bottom, task.stack_top))
+    }
+
+    #[cfg(feature = "phase2-resources")]
+    pub(crate) fn idle_running(&self) -> bool {
+        self.running == Some(Thread(CAPACITY-1))
+    }
+
+    #[cfg(target_arch = "xtensa")]
+    pub(crate) fn runnable_work(&self) -> usize {
+        self.tasks.iter().filter(|task| task.state == State::Ready
+                                 && task.priority != IDLE_PRIORITY).count()
+    }
+
     #[cfg(feature = "coordination")]
     pub(crate) fn is_ready(&self, thread: Thread) -> bool {
         self.tasks[thread.0].state == State::Ready
@@ -295,6 +311,8 @@ impl Scheduler {
     pub(crate) fn finish(&mut self) {
         let thread = self.park(State::Finished);
         self.tasks[thread.0].notifications = 0;
+        #[cfg(feature = "coordination")]
+        super::coordination::retire_owner(thread);
     }
 
     fn make_ready(&mut self, index: usize, delivery: Option<u32>) {

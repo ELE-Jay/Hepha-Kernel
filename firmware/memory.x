@@ -9,7 +9,8 @@ MEMORY
 
 _stext = ORIGIN(FLASH) + 0x200;
 _stack_start = DEFINED(HEPHA_VISION_SRAM) ? ORIGIN(CCM) + LENGTH(CCM) : ORIGIN(RAM) + LENGTH(RAM);
-_stack_end = DEFINED(HEPHA_VISION_SRAM) ? __vision_heap_end : __euninit;
+_stack_end = DEFINED(HEPHA_RESOURCE_LAYOUT) ? _stack_start - 8192 :
+             (DEFINED(HEPHA_VISION_SRAM) ? __vision_heap_end : __euninit);
 
 SECTIONS
 {

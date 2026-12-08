@@ -25,13 +25,15 @@ EVENT = struct.Struct("<3I")
 KINDS = (None, "ready", "dispatch", "preempt", "block", "resume", "thread_exit",
          "release", "finish", "stage_begin", "stage_end", "handoff", "wire_queue",
          "wire_start", "dma_complete", "wire_complete", "irq_enter", "irq_exit",
-         "operator_begin", "operator_end")
+         "operator_begin", "operator_end", "early_exit", "inference_suspend", "inference_resume",
+         "inference_cancel", "sensor_sample")
 ARM_DUE = dict(model=6 * FREQUENCY // 1000, uart=FREQUENCY // 1000)
 
 
 def events(raw):
     magic, count, overflow, origin = TRACE_HEADER.unpack_from(raw)
-    require(magic == 0x48545232 and 0 < count <= 4096 and overflow == 0,
+    capacity = (len(raw) - TRACE_HEADER.size) // EVENT.size
+    require(magic == 0x48545232 and 0 < count <= capacity and overflow == 0,
             f"Trace incomplete: state {magic:#x}, records={count}, lost={overflow}")
     frame = raw[TRACE_HEADER.size:TRACE_HEADER.size + EVENT.size * count]
     require(len(frame) == EVENT.size * count, "Truncated trace")

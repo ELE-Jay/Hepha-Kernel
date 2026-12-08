@@ -4,12 +4,19 @@
 #![no_main]
 #![feature(asm_experimental_arch)]
 
+#[cfg(not(feature = "phase2-sweep"))]
 #[path = "../../src/acoustic.rs"]
 mod acoustic;
+#[allow(dead_code)]
 #[path = "../../src/mnist.rs"]
 mod mnist;
 mod smp_port;
+#[cfg(feature = "phase2-sweep")]
+mod phase2_sweep;
+#[cfg(feature = "phase2-migrate")]
+mod phase2_migrate;
 
+#[cfg(not(feature = "phase2-sweep"))]
 use acoustic::{Layer, Network};
 use core::{cell::RefCell, panic::PanicInfo, sync::atomic::{AtomicU32, Ordering::*}};
 use critical_section::Mutex;
@@ -20,25 +27,35 @@ use esp_hal::{Blocking, clock::CpuClock, cpu_control::{CpuControl, Stack},
 use esp_hal::{interrupt::InterruptConfigurable, uart::{UartInterrupt, UartRx}};
 use smp_port as port;
 
+#[cfg(not(feature = "phase2-sweep"))]
 const NETWORK: Network = include!(concat!(env!("OUT_DIR"), "/asc-network.rs"));
+#[cfg(not(feature = "phase2-sweep"))]
 const AUDIO: &[u8; acoustic::INPUT_BYTES * acoustic::INPUTS] =
     include_bytes!(concat!(env!("OUT_DIR"), "/asc-inputs.bin"));
 const WEIGHTS: &[u8; mnist::WEIGHTS_BYTES] = include_bytes!(concat!(env!("OUT_DIR"), "/mnist-weights.bin"));
+#[cfg(not(feature = "phase2-sweep"))]
 const IMAGES: &[u8; mnist::IMAGES_BYTES] = include_bytes!(concat!(env!("OUT_DIR"), "/mnist-images.bin"));
-const TRIALS: u32 = 8;
+const TRIALS: u32 = if cfg!(feature = "phase2-migrate") { 6 }
+                    else if cfg!(feature = "phase2-sweep") { 7 } else { 8 };
 const WORDS: usize = 11;
 
 static mut APP_STACK: Stack<8192> = Stack::new();
 static mut CAMERA_A: mnist::Workspace = mnist::Workspace::new();
 static mut CAMERA_B: mnist::Workspace = mnist::Workspace::new();
+#[cfg(not(feature = "phase2-sweep"))]
 static mut MICROPHONE: acoustic::Workspace = acoustic::Workspace::new();
+#[cfg(feature = "phase2-sweep")]
+static mut MICROPHONE: phase2_sweep::SpeechWorkspace = phase2_sweep::SpeechWorkspace::new();
 static READY: AtomicU32 = AtomicU32::new(0);
 static QUEUED: AtomicU32 = AtomicU32::new(0);
 static TRIAL: AtomicU32 = AtomicU32::new(0);
+static SEQUENCE: AtomicU32 = AtomicU32::new(0);
 static RELEASES: [AtomicU32; TRIALS as usize] = [const { AtomicU32::new(0) }; TRIALS as usize];
 static RESULTS: [AtomicU32; TRIALS as usize * 3 * WORDS] =
     [const { AtomicU32::new(0) }; TRIALS as usize * 3 * WORDS];
 static TASKS: Mutex<RefCell<Option<[port::Task; 6]>>> = Mutex::new(RefCell::new(None));
+#[cfg(feature = "phase2-migrate")]
+static APP_TASKS: Mutex<RefCell<Option<[port::Task; 2]>>> = Mutex::new(RefCell::new(None));
 static UART: Mutex<RefCell<Option<UartTx<'static, Blocking>>>> = Mutex::new(RefCell::new(None));
 #[cfg(feature = "pipeline-rx")]
 static RECEIVER: Mutex<RefCell<Option<UartRx<'static, Blocking>>>> = Mutex::new(RefCell::new(None));
@@ -59,6 +76,10 @@ fn panic(info: &PanicInfo<'_>) -> ! {
 }
 
 fn task(which: usize) -> port::Task {
+    #[cfg(feature = "phase2-migrate")]
+    if which >= 6 {
+        return critical_section::with(|cs| APP_TASKS.borrow(cs).borrow().unwrap()[which-6]);
+    }
     critical_section::with(|cs| TASKS.borrow(cs).borrow().unwrap()[which])
 }
 
@@ -84,8 +105,10 @@ fn vision(workspace: &mut mnist::Workspace, model: usize) -> ! {
         port::take_notification();
         let trial = TRIAL.load(Acquire);
         let start = port::time();
-        let image = trial / 2 + u32::from(model == 2);
-        let out = workspace.predict(WEIGHTS, IMAGES, image).unwrap();
+        #[cfg(not(feature = "phase2-sweep"))]
+        let out = workspace.predict(WEIGHTS, IMAGES, trial / 2 + u32::from(model == 2)).unwrap();
+        #[cfg(feature = "phase2-sweep")]
+        let out = phase2_sweep::vision(workspace, sample(trial), model, RELEASES[trial as usize].load(Acquire));
         publish(trial, model, start, [out.label, out.digest, out.margin]);
     }
 }
@@ -96,9 +119,18 @@ extern "C" fn first_camera() -> ! {
 }
 
 extern "C" fn second_camera() -> ! {
+    #[cfg(feature = "phase2-migrate")]
+    phase2_migrate::camera();
+    #[cfg(not(feature = "phase2-migrate"))]
     vision(unsafe { &mut *(&raw mut CAMERA_B) }, 2)
 }
 
+#[cfg(feature = "phase2-sweep")]
+fn sample(trial: u32) -> u32 {
+    if cfg!(feature = "phase2-migrate") { trial / 3 } else { trial }
+}
+
+#[cfg(not(feature = "phase2-sweep"))]
 extern "C" fn audio() -> ! {
     // This task is the sole owner of the ASC workspace on APP.
     let workspace = unsafe { &mut *(&raw mut MICROPHONE) };
@@ -117,6 +149,19 @@ extern "C" fn audio() -> ! {
             (h ^ u32::from(score as u8)).wrapping_mul(16_777_619)
         });
         publish(trial, 1, start, [label as u32, hash, margin]);
+    }
+}
+
+#[cfg(feature = "phase2-sweep")]
+extern "C" fn audio() -> ! {
+    // This audio task owns the only speech activation workspace.
+    let workspace = unsafe { &mut *(&raw mut MICROPHONE) };
+    loop {
+        port::take_notification();
+        let trial = TRIAL.load(Acquire);
+        let start = port::time();
+        let result = phase2_sweep::speech(workspace, sample(trial), RELEASES[trial as usize].load(Acquire));
+        publish(trial, 1, start, result);
     }
 }
 
@@ -160,52 +205,83 @@ extern "C" fn control() -> ! {
             if RX_AT[trial as usize].load(Acquire) == 0 {
                 continue;
             }
-            let mut frame = [0u8; 8];
-            rx.read_bytes(&mut frame).unwrap();
-            let tag = b'0' + trial as u8;
-            let limits = [b"24", b"40"];
-            let limit = limits[(trial % 2) as usize];
-            assert_eq!(frame, [b'R', b'X', tag, limit[0], limit[1], b'!', b'\r', b'\n']);
-            threshold = u32::from(frame[3] - b'0') * 10 + u32::from(frame[4] - b'0');
+            let commands = if cfg!(all(feature = "phase2-sweep", not(feature = "phase2-migrate")))
+                && trial == 5 { 3 } else { 1 };
+            for i in 0..commands {
+                let mut frame = [0u8; 8];
+                rx.read_bytes(&mut frame).unwrap();
+                let limit = (if trial % 2 == 0 { 24 } else { 40 }) + 2*i;
+                assert_eq!(frame, [b'R', b'X', b'0' + trial as u8, b'0'+limit/10,
+                                   b'0'+limit%10, b'!', b'\r', b'\n']);
+                threshold = u32::from(frame[3] - b'0') * 10 + u32::from(frame[4] - b'0');
+            }
             previous_trial = trial;
         }
         while READY.load(Acquire) != 0 {
+            #[cfg(feature = "phase2-migrate")]
+            if !phase2_migrate::claim_uart() {
+                break;
+            }
             let model = take(&READY);
             let r = row(trial, model);
             let decision = r[2].load(Relaxed) | (u32::from(r[4].load(Relaxed) < threshold) << 7);
             r[6].store(decision, Relaxed);
             r[7].store(port::time(), Relaxed);
-            assert_eq!(QUEUED.fetch_or(1 << model, Release) & (1 << model), 0);
-            port::notify(task(2));
+            if cfg!(all(feature = "phase2-sweep", not(feature = "phase2-migrate")))
+                && matches!(trial, 0 | 2)
+            {
+                send_report(trial, model);
+            } else {
+                assert_eq!(QUEUED.fetch_or(1 << model, Release) & (1 << model), 0);
+                #[cfg(feature = "phase2-migrate")]
+                if phase2_migrate::placement(trial) == phase2_migrate::Placement::Dynamic {
+                    port::notify_idlest(task(2), task(7));
+                } else {
+                    port::notify(task(2));
+                }
+                #[cfg(not(feature = "phase2-migrate"))]
+                port::notify(task(2));
+            }
         }
     }
 }
 
 extern "C" fn transmit() -> ! {
-    let mut uart = critical_section::with(|cs| UART.borrow(cs).borrow_mut().take().unwrap());
-    const HEX: &[u8] = b"0123456789abcdef";
-    let mut sequence = 0;
     loop {
         port::take_notification();
         let trial = TRIAL.load(Acquire);
-        let model = take(&QUEUED);
-        let r = row(trial, model);
-        let decision = r[6].load(Relaxed) as usize;
-        let frame = [b'P', b'0'+trial as u8, b'0'+model as u8,
-                     HEX[decision >> 4], HEX[decision & 15], b'!', b'\r', b'\n'];
-        r[8].store(port::time(), Relaxed);
-        let start = timer::get_cycle_count();
-        assert_eq!(uart.write_bytes(&frame).unwrap(), frame.len());
-        while uart.flush().is_err() {
-            assert!(timer::get_cycle_count().wrapping_sub(start) < 4_800_000);
-        }
-        r[9].store(port::time(), Relaxed);
-        sequence += 1;
-        r[10].store(sequence, Relaxed);
-        port::notify(task(0));
+        send_report(trial, take(&QUEUED));
     }
 }
 
+fn send_report(trial: u32, model: usize) {
+    let mut uart = critical_section::with(|cs| UART.borrow(cs).borrow_mut().take().unwrap());
+    const HEX: &[u8] = b"0123456789abcdef";
+    let r = row(trial, model);
+    let decision = r[6].load(Relaxed) as usize;
+    let frame = [b'P', b'0'+trial as u8, b'0'+model as u8,
+                 HEX[decision >> 4], HEX[decision & 15], b'!', b'\r', b'\n'];
+    r[8].store(port::time(), Relaxed);
+    let start = timer::get_cycle_count();
+    assert_eq!(uart.write_bytes(&frame).unwrap(), frame.len());
+    while uart.flush().is_err() {
+        assert!(timer::get_cycle_count().wrapping_sub(start) < 4_800_000);
+    }
+    r[9].store(port::time(), Relaxed);
+    r[10].store(SEQUENCE.fetch_add(1, Relaxed)+1, Relaxed);
+    critical_section::with(|cs| UART.borrow(cs).replace(Some(uart)));
+    #[cfg(feature = "phase2-migrate")]
+    phase2_migrate::finish_uart(trial, model);
+    port::notify(task(0));
+}
+
+#[cfg(feature = "phase2-sweep")]
+fn models(trial: u32) -> usize {
+    if cfg!(feature = "phase2-migrate") { 3 }
+    else { [1, 1, 2, 2, 3, 2, 3][trial as usize] }
+}
+
+#[cfg(not(feature = "phase2-sweep"))]
 fn models(trial: u32) -> usize {
     2 + ((trial ^ (trial / 2)) & 1) as usize
 }
@@ -219,7 +295,14 @@ extern "C" fn supervise() -> ! {
             rx_irq_enabled(true);
             unsafe { ets_printf(c"HEPHA ESP32 REQUEST %u\n".as_ptr(), trial) };
         }
+        #[cfg(feature = "phase2-migrate")]
+        phase2_migrate::release(trial);
+        #[cfg(not(feature = "phase2-migrate"))]
         for model in 0..models(trial) {
+            #[cfg(feature = "phase2-sweep")]
+            if trial == 6 && model == 2 {
+                port::sleep_ticks(12);
+            }
             port::notify(task(3+model));
         }
         for _ in 0..models(trial) {
@@ -229,11 +312,17 @@ extern "C" fn supervise() -> ! {
     }
     let (events, overflow) = port::trace_len();
     let [pro, app] = port::ipis();
-    unsafe {
-        ets_printf(c"HEPHA ESP32 PIPELINE 240000000 1000 %u %u %u %u\n".as_ptr(),
-                   pro, app, events as u32, overflow as u32)
+    let header = if cfg!(feature = "phase2-migrate") {
+        c"HEPHA ESP32 MIGRATE 240000000 1000 %u %u %u %u\n"
+    } else if cfg!(feature = "phase2-sweep") {
+        c"HEPHA ESP32 PHASE2 240000000 1000 %u %u %u %u\n"
+    } else {
+        c"HEPHA ESP32 PIPELINE 240000000 1000 %u %u %u %u\n"
     };
+    unsafe { ets_printf(header.as_ptr(), pro, app, events as u32, overflow as u32) };
     for trial in 0..TRIALS {
+        #[cfg(feature = "phase2-migrate")]
+        phase2_migrate::write_witness(trial);
         #[cfg(feature = "pipeline-rx")]
         unsafe {
             ets_printf(c"HEPHA ESP32 RX %u %u\n".as_ptr(), trial, RX_AT[trial as usize].load(Acquire))
@@ -253,7 +342,7 @@ extern "C" fn supervise() -> ! {
         let [stamp, core, kind, thread] = port::trace_event(i);
         unsafe { ets_printf(c"HEPHA ESP32 SWITCH %u %u %u %u\n".as_ptr(), stamp, core, kind, thread) };
     }
-    unsafe { ets_printf(c"HEPHA ESP32 DONE 20\n".as_ptr()) };
+    unsafe { ets_printf(c"HEPHA ESP32 DONE %u\n".as_ptr(), SEQUENCE.load(Relaxed)) };
     port::idle()
 }
 
@@ -271,9 +360,19 @@ fn main() -> ! {
     };
     let (rx, uart) = uart.split();
     let ipi = SoftwareInterruptControl::new(p.SW_INTERRUPT);
+    let camera_b_priority = if cfg!(feature = "phase2-migrate") { 10 } else { 12 };
+    let audio_priority = if cfg!(feature = "phase2-migrate") { 8 } else { 11 };
     let roles = [port::spawn(0, supervise, 4096, 3), port::spawn(0, control, 2048, 8),
                  port::spawn(0, transmit, 2048, 9), port::spawn(0, first_camera, 4096, 11),
-                 port::spawn(1, audio, 4096, 11), port::spawn(0, second_camera, 4096, 12)];
+                 port::spawn(1, audio, 4096, audio_priority),
+                 port::spawn(0, second_camera, 4096, camera_b_priority)];
+    #[cfg(feature = "phase2-migrate")]
+    {
+        let app = [port::spawn(1, second_camera, 4096, camera_b_priority),
+                   port::spawn(1, transmit, 2048, 9)];
+        critical_section::with(|cs| APP_TASKS.borrow(cs).replace(Some(app)));
+        phase2_migrate::init(unsafe { &mut *(&raw mut CAMERA_B) });
+    }
     critical_section::with(|cs| {
         TASKS.borrow(cs).replace(Some(roles));
         UART.borrow(cs).replace(Some(uart));

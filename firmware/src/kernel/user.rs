@@ -170,7 +170,7 @@ fn write(register: usize, value: u32) {
     unsafe { (register as *mut u32).write_volatile(value) }
 }
 
-fn unprivileged() -> bool {
+pub(super) fn unprivileged() -> bool {
     let control: u32;
     unsafe { asm!("mrs {}, control", out(reg) control, options(nomem, nostack, preserves_flags)) };
     control & 1 != 0
