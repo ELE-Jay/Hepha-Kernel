@@ -14,6 +14,7 @@ from stm32f4 import (
 WITNESS_HEADER = struct.Struct("<8I")
 RECORD = struct.Struct("<11I")
 MELDRT_RECORD = struct.Struct("<14I")
+DMA_RECORD = struct.Struct("<15I")
 SEEDS = tuple(range(1, 9))
 MODES = ("native-fixed", "native-checkpoint", "wamr-fixed", "wamr-checkpoint")
 MELDRT_MODES = ("native-fixed", "native-meldrt", "wasm-fixed", "wasm-meldrt")
@@ -21,10 +22,22 @@ CLOCK_HZ = 84_000_000
 MASK32 = (1 << 32) - 1
 WITNESS_VERSIONS = {"MELDRT_WITNESS": 1, "HEPHA_WITNESS": 2,
                     "HEPHA_KERNEL_WITNESS": 3, "HEPHA_EXECUTION_WITNESS": 4,
-                    "HEPHA_MELDRT_WITNESS": 5}
-WITNESS_MAGIC = {1: 0x4d525431, 2: 0x48455032, 3: 0x48455033, 4: 0x48455034, 5: 0x48455035}
-ISOLATION_MASK = {1: 0xff, 2: 0xfff, 3: 0xfff, 4: 0xfff, 5: 0xfff}
-KERNEL_MASK = {1: 0, 2: 3, 3: 0x1f, 4: 0x1f, 5: 0xff}
+                    "HEPHA_MELDRT_WITNESS": 5, "HEPHA_DMA_WITNESS": 6, "HEPHA_MPU_HOST_WITNESS": 7,
+                    "HEPHA_MULTIMODEL_WITNESS": 8, "HEPHA_PROGRESS_WITNESS": 9}
+WITNESS_MAGIC = {1: 0x4d525431, 2: 0x48455032, 3: 0x48455033, 4: 0x48455034,
+                 5: 0x48455035, 6: 0x48455036, 7: 0x48455037, 8: 0x48455038, 9: 0x48455039}
+ISOLATION_MASK = {version: 0xfff for version in WITNESS_VERSIONS.values()}
+ISOLATION_MASK[1] = 0xff
+KERNEL_MASK = {1: 0, 2: 3, 3: 0x1f, 4: 0x1f, 5: 0xff, 6: 0x1ff, 7: 0x3ff, 8: 0x7ff, 9: 0x7ff}
+MPU_CONTROL = struct.Struct("<4I")
+MULTIMODEL_CONTROL = {8: struct.Struct("<38I"), 9: struct.Struct("<42I")}
+MULTIMODEL_SEEDS = (1, 3, 2)
+
+
+def record_layout(version):
+    if version >= 6:
+        return DMA_RECORD
+    return MELDRT_RECORD if version >= 4 else RECORD
 
 
 def classify(seed):
@@ -49,17 +62,103 @@ def refine(seed):
     return digest
 
 
-def witness_symbol(build):
+def sram_symbol(build, names):
     for line in (build / "symbols.txt").read_text().splitlines():
         values = line.split()
-        if len(values) == 4 and values[3] in WITNESS_VERSIONS:
+        if len(values) == 4 and values[3] in names:
             addr, size = (int(value, 16) for value in values[:2])
             require(0x20000000 <= addr < addr + size <= 0x20020000, "Witness outside SRAM")
-            return addr, size, WITNESS_VERSIONS[values[3]]
-    raise ValueError("Missing firmware witness")
+            return addr, size, values[3]
+    raise ValueError("Missing firmware witness: {}".format(", ".join(names)))
 
 
-def checkpoint_evidence(mode, follow_up, inference, checkpoint, values):
+def witness_symbol(build):
+    addr, size, name = sram_symbol(build, WITNESS_VERSIONS)
+    return addr, size, WITNESS_VERSIONS[name]
+
+
+def mpu_witness(build):
+    address, size, _ = sram_symbol(build, ("HEPHA_MPU_CONTROL",))
+    require(size == MPU_CONTROL.size, "Unexpected MPU control size")
+    return [address, size]
+
+
+def mpu_decode(path):
+    seed, prediction, fault, peer_canary = MPU_CONTROL.unpack(path.read_bytes())
+    require(seed == 3 and prediction == classify(seed), "Unprivileged inference differs")
+    require(fault == 0x82 and peer_canary == 0x51afe016, "MPU domain control differs")
+    return dict(seed=seed, prediction=prediction, fault_status=fault, canary=peer_canary)
+
+
+def multimodel_witness(build, version):
+    address, size, _ = sram_symbol(build, ("HEPHA_MULTIMODEL_CONTROL",))
+    require(size == MULTIMODEL_CONTROL[version].size * 2 * len(MULTIMODEL_SEEDS),
+            "Unexpected two-stream witness size")
+    return [address, size]
+
+
+def multimodel_decode(path, version):
+    trials = []
+    for trial, words in enumerate(MULTIMODEL_CONTROL[version].iter_unpack(path.read_bytes())):
+        (seed, adaptive, timed, prefix_start, branch_at, released, peer_start, event, decision_at,
+         branch, prefix_hash, ended, unit_us) = words[:13]
+        require((seed, adaptive, timed) == (
+            MULTIMODEL_SEEDS[trial % 3], trial >= 3, trial % 3 == 2), "Two-stream scenario differs")
+        require(prefix_start < branch_at <= ended and 0 < released <= peer_start < ended
+                and unit_us > 0, "Two-stream release or model timestamps differ")
+        require((released >= 200 * 84 and released > prefix_start if timed else released <= prefix_start),
+                "Timer release was not observed during the timed case")
+        require(branch == int(classify(seed) & 0x7fffffff < 2000)
+                and prefix_hash == (refine(seed) ^ refine(seed + 97)),
+                "Two-stream branch or prefix digest differs")
+        require(event in (0, 1, 2, 3) and (not event or adaptive), "Unexpected scheduling event")
+        if event:
+            require(released <= decision_at <= peer_start, "Handoff occurred before peer eligibility")
+            if event == 1:
+                require(peer_start < prefix_start, "Early lookahead did not run the peer before the prefix")
+            else:
+                require(branch_at <= decision_at, "Handoff preceded branch publication")
+        else:
+            require(decision_at == 0, "Unexpected scheduling timestamp")
+        slots = []
+        for slot in range(5):
+            digest, publish, tx, dma, wire = words[13 + slot * 5:18 + slot * 5]
+            if slot in (1, 2) and branch == 0:
+                require((digest, publish, tx, dma, wire) == (0,) * 5, "Unexpected short-branch record")
+                continue
+            expected = (refine(seed + 2000 + slot - 3) if slot >= 3
+                        else (refine(seed + 1000 + slot) if branch else prefix_hash))
+            require(digest == expected, "Two-stream output digest differs")
+            require((peer_start if slot >= 3 else branch_at) <= publish <= tx < dma < wire <= ended,
+                    "Record was sent before publication or outside the observed round")
+            require(wire - tx >= 670 * 84, "Record finished sooner than expected for 8N1 UART")
+            slots.append(dict(slot=slot, digest=digest, publish=publish, tx=tx, dma=dma, wire=wire))
+        by_wire = sorted(slots, key=lambda row: row["tx"])
+        require(all(a["wire"] <= b["tx"] for a, b in zip(by_wire, by_wire[1:])),
+                "Overlapping records on one UART")
+        row = dict(seed=seed, adaptive=bool(adaptive), timer_release=bool(timed),
+                   prefix_start=prefix_start, branch=branch, branch_cycle=branch_at,
+                   peer_release=released, peer_start=peer_start, handoff_event=event,
+                   decision_cycle=decision_at, elapsed=ended, warmup_unit_us=unit_us, records=slots)
+        if version >= 9:
+            plans, observed, release_order, progress_order = words[38:]
+            require(0 <= plans <= 2 and (plans == 0 or (adaptive and branch and observed > 0
+                    and release_order in (0, 1, 2) and progress_order in (0, 1))),
+                    "Invalid incremental release evaluation")
+            if adaptive and timed:
+                require(plans or event == 2, "Live timer release never reached the adaptive policy")
+            if event == 3:
+                require(plans and (release_order == 1 or progress_order == 1),
+                        "Handoff lacks a live progress decision")
+            row["progress_plan"] = dict(evaluations=plans, sample_us=observed,
+                                        release_order=release_order, progress_order=progress_order)
+        trials.append(row)
+    require(len(trials) == 2 * len(MULTIMODEL_SEEDS)
+            and any(t["handoff_event"] for t in trials), "Two-stream dispatch was not exercised")
+    return trials
+
+
+def checkpoint_evidence(mode, follow_up, inference, checkpoint, values, dma):
     remaining, peer_due, report_due = values
     if mode % 2 == 0 or not follow_up:
         require(values == (0, 0, 0), "Unexpected MeldRT input in a fixed or short job")
@@ -69,15 +168,22 @@ def checkpoint_evidence(mode, follow_up, inference, checkpoint, values):
     require((peer_due, report_due) == expected and remaining == expected_remaining,
             "MeldRT deadline or continuation estimate differs")
     now = checkpoint // 84
-    peer_first = now + 800
-    report_first = now + remaining + 800
-    selected = remaining > 0 and peer_first <= peer_due < report_first <= report_due
+    if dma:
+        peer_wire = now + 30 + 695
+        overlap_end = max(now + 30 + remaining, peer_wire)
+        report_first = now + remaining + 30 + 695
+        selected = (remaining > 0 and peer_wire <= peer_due and overlap_end <= report_due
+                    and (report_first > peer_due or overlap_end < report_first))
+    else:
+        peer_first = now + 800
+        report_first = now + remaining + 800
+        selected = remaining > 0 and peer_first <= peer_due < report_first <= report_due
     return selected, dict(estimated_continuation_us=remaining,
                           peer_deadline_us=peer_due, report_deadline_us=report_due)
 
 
 def decode(raw, modes, version):
-    wire = MELDRT_RECORD if version >= 4 else RECORD
+    wire = record_layout(version)
     names = MELDRT_MODES if version >= 4 else MODES
     require(modes in (2, 4) and len(raw) == WITNESS_HEADER.size + wire.size * len(SEEDS) * modes,
             "Invalid witness length or mode count")
@@ -109,10 +215,15 @@ def decode(raw, modes, version):
         selected = mode % 2 == 1 and follow_up
         evidence = {}
         if version >= 4:
-            selected, evidence = checkpoint_evidence(mode, follow_up, inference, checkpoint, record[11:])
+            selected, evidence = checkpoint_evidence(mode, follow_up, inference, checkpoint,
+                                                      record[11:14], version >= 6)
         require(handoff == int(selected), "Unexpected dispatch decision")
+        if version >= 6:
+            require(tx < record[14] < tc, "DMA completion did not precede USART wire completion")
+            evidence["dma_complete_cycle"] = record[14]
         if handoff:
-            require(checkpoint <= tx < tc < end, "Sender was not dispatched at inference checkpoint")
+            require(checkpoint <= tx < end and (version >= 6 or tc < end),
+                    "Sender was not dispatched at inference checkpoint")
         else:
             require(end <= tx, "Native priority or no-follow-up control differs")
         results.append(dict(mode=names[mode], seed=seed, follow_up=follow_up, handoff=bool(handoff),
@@ -137,7 +248,7 @@ def run(args):
         chip = read(args.board_reference)
         guard = uid_guard(chip["uid"])
         addr, size, version = witness_symbol(args.build)
-        wire = MELDRT_RECORD if version >= 4 else RECORD
+        wire = record_layout(version)
         modes = {WITNESS_HEADER.size + wire.size * len(SEEDS) * m: m for m in (2, 4)}[size]
         binary = args.build / "workload.bin"
         plan = dict(firmware_sha256=sha(binary), elf_sha256=sha(args.build / "workload.elf"),
@@ -145,6 +256,10 @@ def run(args):
                     reference_sha256=sha(args.board_reference), witness_address=addr,
                     witness_size=size, witness_version=version, modes=modes,
                     resets=args.resets, capture_delay_ms=5000 if version >= 4 else 1200)
+        if version >= 7:
+            plan["mpu_witness"] = mpu_witness(args.build)
+        if version >= 8:
+            plan["multimodel_witness"] = multimodel_witness(args.build, version)
         args.output.mkdir(parents=True, exist_ok=False)
         freeze(args.output / "protocol.json", plan)
         signal.signal(signal.SIGTERM, interrupted)
@@ -159,8 +274,26 @@ def run(args):
                         plan["capture_delay_ms"])
                     + "dump_image {} {:#x} {}".format(tclpath(raw), addr, size)
                 )
+                if version >= 7:
+                    mpu = raw.with_suffix(".mpu")
+                    command += "; dump_image {} {:#x} {}".format(
+                        tclpath(mpu), *plan["mpu_witness"])
+                    debug_addr, debug_size, _ = sram_symbol(args.build, ("HEPHA_DMA_FAILURE",))
+                    command += "; dump_image {} {:#x} {}".format(
+                        tclpath(raw.with_suffix(".dma-diagnostics")), debug_addr, debug_size)
+                if version >= 8:
+                    multi = raw.with_suffix(".multimodel")
+                    command += "; dump_image {} {:#x} {}".format(
+                        tclpath(multi), *plan["multimodel_witness"])
                 openocd(args.output / "reset-{}.log".format(reset), command)
-                freeze(raw.with_suffix(".json"), dict(sha256=sha(raw), reset=reset))
+                receipt = dict(sha256=sha(raw), reset=reset)
+                if version >= 7:
+                    receipt["mpu_sha256"] = sha(mpu)
+                    mpu_decode(mpu)
+                if version >= 8:
+                    receipt["multimodel_sha256"] = sha(multi)
+                    multimodel_decode(multi, version)
+                freeze(raw.with_suffix(".json"), receipt)
                 decode(raw.read_bytes(), modes, version)
     plan = read(args.output / "protocol.json")
     version = plan.get("witness_version", 1)
@@ -171,9 +304,25 @@ def run(args):
     restored = next(args.output.glob("connection-*/restored.json"))
     require(read(restored)["flash_sha256"] == plan["original_flash"], "Missing restore proof")
     all_rows = []
+    mpu_checks = []
+    multimodel_trials = []
+    if version >= 7:
+        require(plan["mpu_witness"] == mpu_witness(args.build), "MPU witness identity differs")
+    if version >= 8:
+        require(plan["multimodel_witness"] == multimodel_witness(args.build, version),
+                "Two-stream witness identity differs")
     for reset in range(1, plan["resets"] + 1):
         raw = args.output / "reset-{}.bin".format(reset)
-        require(sha(raw) == read(raw.with_suffix(".json"))["sha256"], "Capture digest differs")
+        receipt = read(raw.with_suffix(".json"))
+        require(sha(raw) == receipt["sha256"], "Capture digest differs")
+        if version >= 7:
+            mpu = raw.with_suffix(".mpu")
+            require(sha(mpu) == receipt["mpu_sha256"], "MPU capture digest differs")
+            mpu_checks.append(dict(mpu_decode(mpu), reset=reset))
+        if version >= 8:
+            multi = raw.with_suffix(".multimodel")
+            require(sha(multi) == receipt["multimodel_sha256"], "Two-stream capture digest differs")
+            multimodel_trials.extend(dict(row, reset=reset) for row in multimodel_decode(multi, version))
         reset_rows = decode(raw.read_bytes(), plan["modes"], version)
         all_rows.extend(dict(row, reset=reset) for row in reset_rows)
     summary = {}
@@ -195,11 +344,32 @@ def run(args):
             summary[mode]["uart_within_deadline"] = sum(
                 row["transmit_complete_cycle"] <= (1000 if mode.startswith("native") else 10000) * 84
                 for row in rows)
+        if version >= 6:
+            peer_due, report_due = (1000, 6000) if mode.startswith("native") else (10000, 1500000)
+            summary[mode]["joint_on_time"] = sum(
+                row["transmit_complete_cycle"] <= peer_due * 84
+                and row["prediction_cycle"] <= report_due * 84 for row in rows)
+            summary[mode]["prediction_finished_during_dma_tx"] = sum(
+                row["send_cycle"] < row["prediction_cycle"] < row["transmit_complete_cycle"]
+                for row in rows)
     result = dict(resets=plan["resets"], modes=summary,
                   isolation_mask=ISOLATION_MASK[version] if plan["modes"] == 4 else 0)
     if version >= 2:
         result.update(witness_version=version, kernel_mask=KERNEL_MASK[version])
-    freeze(args.output / "verified.json", dict(summary=result, records=all_rows))
+    if version >= 7:
+        result["mpu_checks"] = mpu_checks
+    verified = dict(summary=result, records=all_rows)
+    if version >= 8:
+        verified["multimodel"] = multimodel_trials
+        result["multimodel"] = dict(
+            trials=len(multimodel_trials), records=sum(len(t["records"]) for t in multimodel_trials),
+            handoffs=sum(bool(t["handoff_event"]) for t in multimodel_trials),
+            timer_releases=sum(t["timer_release"] for t in multimodel_trials),
+        )
+        if version >= 9:
+            result["multimodel"]["progress_evaluations"] = sum(
+                t["progress_plan"]["evaluations"] for t in multimodel_trials)
+    freeze(args.output / "verified.json", verified)
     print(json.dumps(result, indent=2, sort_keys=True))
 
 

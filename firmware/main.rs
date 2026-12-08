@@ -9,31 +9,38 @@ use core::sync::atomic::{AtomicU32, Ordering::SeqCst};
 use cortex_m::{asm, interrupt::{self, Mutex}, peripheral::{DWT, scb::SystemHandler, syst::SystClkSource}};
 use cortex_m_rt::{entry, exception, ExceptionFrame};
 use hepha_kernel::{self as kernel, Mailbox, Thread};
-use stm32f4xx_hal::{pac, prelude::*, serial::{Serial, Tx, config::Config}};
+use stm32f4xx_hal::{pac, prelude::*, serial::{Serial, config::Config}};
 
 mod allocator;
 mod kernel_checks;
 mod model;
+mod mpu;
+mod multimodel;
+mod uart_dma;
 mod wire;
 #[cfg(hepha_wasm)]
 use hepha_kernel::wasm::{Runtime, Workspace};
 #[cfg(hepha_wasm)]
 mod wasm_checks;
 
-const MAGIC: u32 = 0x48455035;
+const MAGIC: u32 = 0x48455039;
 const DONE: u32 = 0x444f4e45;
 const HEADER: usize = 8;
-const FIELDS: usize = 14;
+const FIELDS: usize = 15;
 const SEEDS: u32 = 8;
 const MODES: u32 = if cfg!(hepha_wasm) { 4 } else { 2 };
 const RECORDS: usize = (SEEDS * MODES) as usize;
 
 #[used]
 #[unsafe(no_mangle)]
-static HEPHA_MELDRT_WITNESS: [AtomicU32; HEADER + RECORDS * FIELDS] =
+static HEPHA_PROGRESS_WITNESS: [AtomicU32; HEADER + RECORDS * FIELDS] =
     [const { AtomicU32::new(0) }; HEADER + RECORDS * FIELDS];
 
-static TX: Mutex<RefCell<Option<Tx<pac::USART2, u8>>>> = Mutex::new(RefCell::new(None));
+#[used]
+#[unsafe(no_mangle)]
+static HEPHA_MPU_CONTROL: [AtomicU32; 4] = [const { AtomicU32::new(0) }; 4];
+
+static TX: Mutex<RefCell<Option<uart_dma::TxDma>>> = Mutex::new(RefCell::new(None));
 
 static INFER: Mailbox = Mailbox::new();
 static SEND: Mailbox = Mailbox::new();
@@ -48,15 +55,15 @@ static GUEST_STORAGE_TAKEN: core::sync::atomic::AtomicBool =
 static SENDER: Mutex<Cell<Option<Thread>>> = Mutex::new(Cell::new(None));
 
 fn header(index: usize, value: u32) {
-    HEPHA_MELDRT_WITNESS[index].store(value, SeqCst);
+    HEPHA_PROGRESS_WITNESS[index].store(value, SeqCst);
 }
 
 fn put(round: u32, index: usize, value: u32) {
-    HEPHA_MELDRT_WITNESS[HEADER + round as usize * FIELDS + index].store(value, SeqCst);
+    HEPHA_PROGRESS_WITNESS[HEADER + round as usize * FIELDS + index].store(value, SeqCst);
 }
 
 fn elapsed(round: u32) -> u32 {
-    let begin = HEPHA_MELDRT_WITNESS[HEADER + round as usize * FIELDS + 3].load(SeqCst);
+    let begin = HEPHA_PROGRESS_WITNESS[HEADER + round as usize * FIELDS + 3].load(SeqCst);
     DWT::cycle_count().wrapping_sub(begin)
 }
 
@@ -128,16 +135,16 @@ fn meldrt_checkpoint(round: u32, sender: Thread, mode: u32, sampled: u32) -> boo
     use kernel::meldrt::{Job, ReadyPair};
 
     let now_us = sampled / 84;
-    let first_us = (sampled - HEPHA_MELDRT_WITNESS[
+    let first_us = (sampled - HEPHA_PROGRESS_WITNESS[
         HEADER + round as usize * FIELDS + 4
     ].load(SeqCst)).div_ceil(84);
-    // Refinement invokes the same classifier 64 times. The wire task sends a
-    // single blocking frame, so its transmission occupies the CPU.
+    // The continuation runs the same classifier 64 times. The sender blocks
+    // after submitting DMA, so charge setup to CPU and transmission to the wire.
     let remaining_us = first_us * 64;
     let (peer_due, report_due) = deadlines(mode);
     let state = ReadyPair {
         report: Job { cpu_us: remaining_us, serial_us: 0, deadline_us: report_due },
-        peer: Job { cpu_us: 800, serial_us: 0, deadline_us: peer_due },
+        peer: Job { cpu_us: 30, serial_us: wire::service_us(8), deadline_us: peer_due },
         now_us,
         serial_ready_us: now_us,
         frame_us: 0,
@@ -158,17 +165,24 @@ extern "C" fn sender() -> ! {
     let supervisor = supervisor_thread();
     let mut uart = interrupt::free(|cs| TX.borrow(cs).borrow_mut().take()).expect("configured UART");
     wire::verify_arbitration(&mut uart);
-    header(7, 255);
+    header(7, 0x3ff);
     kernel::notify(supervisor).unwrap();
     loop {
         let round = SEND.receive();
-        put(round, 7, elapsed(round));
+        if round == multimodel::START_WIRE {
+            multimodel::send_round(&mut uart);
+            kernel::notify(supervisor).unwrap();
+            continue;
+        }
         let bytes = [0xa5, 0x5a, round as u8, (round as u8) ^ 0xff, 1, 2, 3, 4];
         let (due_us, _) = deadlines(round / SEEDS);
         let mut pending = [Some(wire::Record { bytes: &bytes, due_us, ticket: round })];
-        let release = HEPHA_MELDRT_WITNESS[HEADER + round as usize * FIELDS + 3].load(SeqCst);
-        wire::transmit_next(&mut uart, &mut pending, release, 0).expect("round UART record");
-        put(round, 8, elapsed(round));
+        let release = HEPHA_PROGRESS_WITNESS[HEADER + round as usize * FIELDS + 3].load(SeqCst);
+        let (_, transfer) = wire::transmit_next(&mut uart, &mut pending, release, 0)
+            .expect("round UART record");
+        put(round, 7, transfer.start.wrapping_sub(release));
+        put(round, 8, transfer.wire_done.wrapping_sub(release));
+        put(round, 14, transfer.dma_done.wrapping_sub(release));
         kernel::notify(supervisor).unwrap();
     }
 }
@@ -193,6 +207,8 @@ extern "C" fn supervisor() -> ! {
         kernel::take_notification();
         header(4, round + 1);
     }
+    multimodel::run(&SEND);
+    header(7, 0x7ff);
     header(1, DONE);
     loop {
         asm::wfi();
@@ -202,6 +218,7 @@ extern "C" fn supervisor() -> ! {
 #[exception]
 fn SysTick() {
     kernel::tick();
+    multimodel::tick();
 }
 
 #[exception]
@@ -235,6 +252,9 @@ fn start() -> ! {
     header(2, clocks.sysclk().to_Hz());
     cp.DCB.enable_trace();
     cp.DWT.enable_cycle_counter();
+    for (word, value) in HEPHA_MPU_CONTROL.iter().zip(mpu::verify(&mut cp.MPU)) {
+        word.store(value, SeqCst);
+    }
     // PendSV must run after every other interrupt exits.
     unsafe {
         cp.SCB.set_priority(SystemHandler::PendSV, 0xff);
@@ -243,7 +263,7 @@ fn start() -> ! {
     let pins = dp.GPIOA.split();
     let cfg = Config::default().baudrate(wire::BAUD.bps());
     let uart = Serial::tx(dp.USART2, pins.pa2, cfg, &clocks).unwrap();
-    interrupt::free(|cs| TX.borrow(cs).borrow_mut().replace(uart));
+    interrupt::free(|cs| TX.borrow(cs).borrow_mut().replace(uart_dma::TxDma::new(uart, dp.DMA1)));
     allocator::init_heap();
     let mut tick = cp.SYST;
     tick.set_clock_source(SystClkSource::Core);

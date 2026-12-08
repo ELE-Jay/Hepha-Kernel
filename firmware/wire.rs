@@ -2,7 +2,7 @@
 
 use cortex_m::peripheral::DWT;
 use hepha_kernel::meldrt::{FRAME_SLOTS, FrameSet, WireCosts, meldrt_joint_record_stream};
-use stm32f4xx_hal::{pac, prelude::*, serial::Tx};
+use crate::uart_dma::{Transmission, TxDma};
 
 pub const BAUD: u32 = 115_200;
 const CYCLES_PER_US: u32 = 84;
@@ -14,8 +14,8 @@ pub struct Record<'a> {
     pub ticket: u32,
 }
 
-fn service_us(bytes: &[u8]) -> u32 {
-    (bytes.len() as u32 * 10_000_000).div_ceil(BAUD)
+pub fn service_us(bytes: usize) -> u32 {
+    (bytes as u32 * 10_000_000).div_ceil(BAUD)
 }
 
 fn wall_us(release: u32) -> u32 {
@@ -23,11 +23,20 @@ fn wall_us(release: u32) -> u32 {
 }
 
 pub fn transmit_next(
-    uart: &mut Tx<pac::USART2, u8>,
+    uart: &mut TxDma,
     pending: &mut [Option<Record<'_>>],
     release: u32,
     guard_us: u32,
-) -> Option<(usize, u32)> {
+) -> Option<(usize, Transmission)> {
+    let (slot, record) = select_next(pending, release, guard_us)?;
+    Some((slot, uart.send(record.bytes)))
+}
+
+pub fn select_next<'a>(
+    pending: &mut [Option<Record<'a>>],
+    release: u32,
+    guard_us: u32,
+) -> Option<(usize, Record<'a>)> {
     assert!(pending.len() <= FRAME_SLOTS);
     let mut frames = FrameSet {
         ready: 0,
@@ -40,7 +49,7 @@ pub fn transmit_next(
             frames.ready |= 1 << slot;
             frames.due_us[slot] = record.due_us;
             frames.ticket[slot] = record.ticket;
-            costs.remaining_us[slot] = service_us(record.bytes);
+            costs.remaining_us[slot] = service_us(record.bytes.len());
         }
     }
     let order = meldrt_joint_record_stream(frames, costs, guard_us);
@@ -48,14 +57,10 @@ pub fn transmit_next(
     // a single-frame transmission from a stream.
     let slot = usize::try_from(order).ok()? % FRAME_SLOTS;
     let record = pending.get_mut(slot)?.take()?;
-    for byte in record.bytes {
-        uart.bwrite_all(&[*byte]).unwrap();
-    }
-    uart.bflush().unwrap();
-    Some((slot, wall_us(release)))
+    Some((slot, record))
 }
 
-pub fn verify_arbitration(uart: &mut Tx<pac::USART2, u8>) {
+pub fn verify_arbitration(uart: &mut TxDma) {
     let long = [0x61; 16];
     let short = [0x62; 8];
     // With slack, service the shorter frame first. With the tighter
@@ -68,11 +73,15 @@ pub fn verify_arbitration(uart: &mut Tx<pac::USART2, u8>) {
         ];
         let release = DWT::cycle_count();
         for slot in expected {
-            let (chosen, finished) = transmit_next(uart, &mut pending, release, service_us(&short))
+            let (chosen, transfer) = transmit_next(uart, &mut pending, release, service_us(short.len()))
                 .expect("queued UART record");
             assert_eq!(chosen, slot);
+            let dma = transfer.dma_done.wrapping_sub(transfer.start);
+            let wire = transfer.wire_done.wrapping_sub(transfer.start);
+            assert!(0 < dma && dma < wire);
+            let finished = transfer.wire_done.wrapping_sub(release).div_ceil(CYCLES_PER_US);
             assert!(finished <= deadlines[slot]);
         }
-        assert_eq!(transmit_next(uart, &mut pending, release, 0), None);
+        assert!(transmit_next(uart, &mut pending, release, 0).is_none());
     }
 }

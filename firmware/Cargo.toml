@@ -12,6 +12,16 @@ path = "main.rs"
 test = false
 bench = false
 
+[[bin]]
+name = "hepha-tinyml-f407"
+path = "tinyml.rs"
+required-features = ["tinyml-replay"]
+test = false
+bench = false
+
+[features]
+tinyml-replay = []
+
 [dependencies]
 buddy_system_allocator = { version = "=0.11.0", default-features = false }
 cortex-m = "=0.7.7"

@@ -9,6 +9,7 @@ fn main() {
     println!("cargo:rustc-link-arg=-Tlink.x");
     println!("cargo:rustc-check-cfg=cfg(hepha_wasm)");
     println!("cargo:rerun-if-env-changed=HEPHA_GUEST_DIR");
+    println!("cargo:rerun-if-env-changed=HEPHA_TINYML_DIR");
 
     if let Ok(dir) = env::var("HEPHA_GUEST_DIR") {
         let dir = PathBuf::from(dir);
@@ -18,5 +19,13 @@ fn main() {
             fs::copy(path, out.join(image)).unwrap();
         }
         println!("cargo:rustc-cfg=hepha_wasm");
+    }
+    if env::var_os("CARGO_FEATURE_TINYML_REPLAY").is_some() {
+        let dir = PathBuf::from(env::var_os("HEPHA_TINYML_DIR").expect("prepare the pinned TinyML inputs"));
+        for name in ["mnist-weights.bin", "mnist-images.bin", "asc-network.rs", "asc-inputs.bin"] {
+            let path = dir.join(name);
+            println!("cargo:rerun-if-changed={}", path.display());
+            fs::copy(path, out.join(name)).unwrap();
+        }
     }
 }

@@ -12,3 +12,4 @@ __pycache__/
 .DS_Store
 
 /firmware/target/
+/firmware/esp32/target/

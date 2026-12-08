@@ -1,0 +1,23 @@
+[package]
+name = "hepha-esp32"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+publish = false
+
+[dependencies]
+esp-hal = { version = "=0.23.1", features = ["esp32"] }
+
+[features]
+tinyml-replay = []
+
+[[bin]]
+name = "hepha-esp32-tinyml"
+path = "src/tinyml.rs"
+required-features = ["tinyml-replay"]
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"

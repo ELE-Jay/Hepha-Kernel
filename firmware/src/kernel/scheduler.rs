@@ -6,6 +6,13 @@ const HANDOFF_TICKS: u8 = 2;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Thread(usize);
 
+#[cfg(target_arch = "xtensa")]
+impl Thread {
+    pub(crate) fn index(self) -> usize {
+        self.0
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NotifyError {
     InvalidThread,

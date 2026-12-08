@@ -1,17 +1,20 @@
 # Hepha Kernel
 
-Hepha is a single-core Rust RTOS for STM32F407. The kernel provides preemptive
+Hepha is a single-core Rust RTOS for STM32F407 and classic ESP32. The kernel provides preemptive
 priority scheduling, round-robin dispatch among equal priorities, counting
-semaphores, mailboxes, task notifications, timed waits, and Cortex-M4F
-context switches. Threads have fixed stacks in CCM.
+semaphores, mailboxes, task notifications, and timed waits on Cortex-M4F.
+The ESP32 port uses the same scheduler on PRO CPU with Xtensa context switches,
+task notifications and interrupt-driven UART. [ESP32 build and replay](firmware/esp32/README.md)
 
 Hepha incorporates MeldRT's CPU and communication scheduling policy.
 The inference task reports the observed cost of its first stage and whether
 the result requires refinement. The kernel checks the projected CPU and UART
 completion times against the workload's deadlines, then considers a bounded
 handoff to the ready sender. The sender's dispatch still goes through the
-kernel's priority checks. The UART task also uses MeldRT's record-stream
-policy for queued frames. [MeldRT integration](docs/meldrt-integration.md)
+kernel's priority checks. On STM32F407, two inference streams can publish
+results independently to a shared DMA UART. The policy processes branch
+lookahead, timer releases, observed invocation progress, and queued frames.
+[MeldRT integration](docs/meldrt-integration.md)
 
 ## Wasm execution
 
@@ -71,7 +74,13 @@ python3 tools/capture.py --build build/board --output runs/f407 \
 python3 tools/capture.py --replay --build build/board --output runs/f407
 ```
 
-Each reset checks native kernel behavior, UART arbitration, and Wasm admission,
-isolation, and recovery. The workload tests native and Wasm inference with both fixed-priority
-dispatch and MeldRT. See the [MeldRT integration results](results/stm32f407-meldrt-integration.md)
-and the [earlier Rust model results](results/stm32f407-rust-model.md).
+Each reset checks native kernel behavior, DMA and UART completion, MPU
+permissions for a bounded native inference call, and Wasm admission,
+isolation, and recovery. The workload tests native and Wasm inference with both
+fixed-priority dispatch and MeldRT.
+[Hardware and model replay results](results/meldrt-port.md)
+
+Hepha also builds standalone visual and acoustic replays from the original
+MeldRT test inputs and model coefficients. The fixed graphs execute in Rust
+on the same kernel. The replay checks predictions against the archived
+NNoM and TensorFlow Lite Micro runs. [Prepare and verify the original fixtures](docs/meldrt-integration.md#original-tinyml-fixtures)

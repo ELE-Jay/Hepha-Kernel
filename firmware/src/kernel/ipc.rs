@@ -87,6 +87,18 @@ struct Queue {
     len: usize,
 }
 
+impl Queue {
+    fn pop(&mut self) -> Option<u32> {
+        if self.len == 0 {
+            return None;
+        }
+        let value = self.values[self.start];
+        self.start = (self.start + 1) % MAILBOX_CAPACITY;
+        self.len -= 1;
+        Some(value)
+    }
+}
+
 /// Eight FIFO words with direct delivery to the highest-priority waiting task.
 pub struct Mailbox {
     queue: Mutex<RefCell<Queue>>,
@@ -126,11 +138,7 @@ impl Mailbox {
     pub fn receive(&'static self) -> u32 {
         require_task();
         let delivery = locked(|scheduler, cs| {
-            let mut queue = self.queue.borrow(cs).borrow_mut();
-            if queue.len != 0 {
-                let value = queue.values[queue.start];
-                queue.start = (queue.start + 1) % MAILBOX_CAPACITY;
-                queue.len -= 1;
+            if let Some(value) = self.queue.borrow(cs).borrow_mut().pop() {
                 return Ok(value);
             }
             let thread = scheduler.wait(self.channel(), None);
@@ -141,6 +149,10 @@ impl Mailbox {
             Ok(value) => value,
             Err(thread) => resumed_value(thread).expect("mailbox receiver has a word"),
         }
+    }
+
+    pub fn try_receive(&self) -> Option<u32> {
+        interrupt::free(|cs| self.queue.borrow(cs).borrow_mut().pop())
     }
 }
 
