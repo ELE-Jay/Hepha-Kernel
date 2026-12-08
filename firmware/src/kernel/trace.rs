@@ -7,7 +7,9 @@ use super::Thread;
 
 const WORDS: usize = 3;
 const HEADER: usize = 4;
-const CAPACITY: usize = if cfg!(feature = "phase2-resources") {
+const CAPACITY: usize = if cfg!(feature = "phase3-protected") {
+    7168
+} else if cfg!(feature = "phase2-resources") {
     6400
 } else if cfg!(feature = "phase2-unified") {
     5760

@@ -13,6 +13,27 @@ fn main() -> io::Result<()> {
     let weights: &[u8; mnist::WEIGHTS_BYTES] = weights.as_slice().try_into().unwrap();
     let pixels = fs::read(&args[2])?;
     assert!(!pixels.is_empty() && pixels.len() % 784 == 0);
+    if args[3] == "--compare-tiles" {
+        assert_eq!(args.len(), 4);
+        let mut workspace = mnist::Workspace::new();
+        for image in pixels.chunks_exact(784) {
+            let mut cursor = workspace.prepare(image.try_into().unwrap());
+            let full = loop {
+                if let Some((_, scores)) = workspace.step_with_scores(weights, &mut cursor) {
+                    break scores;
+                }
+            };
+            let mut cursor = workspace.prepare(image.try_into().unwrap());
+            let fine = loop {
+                if let Some((_, scores)) = workspace.step_fine_with_scores(weights, &mut cursor) {
+                    break scores;
+                }
+            };
+            assert_eq!(full, fine);
+        }
+        println!("All ten output bytes matched for {} frozen images.", pixels.len()/784);
+        return Ok(());
+    }
     let mut features = io::BufWriter::new(fs::File::create(&args[3])?);
     let mut predictions = args.get(4).map(fs::File::create).transpose()?.map(io::BufWriter::new);
     let mut workspace = mnist::Workspace::new();

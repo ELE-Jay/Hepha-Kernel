@@ -262,6 +262,10 @@ pub fn begin(ticket: Ticket, stage: u16) -> Result<(), Error> {
         return Err(Error::Ownership);
     }
     require_task();
+    begin_bound(ticket, stage)
+}
+
+fn begin_bound(ticket: Ticket, stage: u16) -> Result<(), Error> {
     locked(|scheduler, cs| {
         let thread = scheduler.running().ok_or(Error::Ownership)?;
         let mut state = STATE.borrow(cs).borrow_mut();
@@ -321,6 +325,12 @@ fn suspend(ticket: Ticket, continuation: Continuation, automatic: bool)
         return Err(Error::Ownership);
     }
     require_task();
+    suspend_bound(ticket, continuation, automatic)
+}
+
+fn suspend_bound(ticket: Ticket, continuation: Continuation, automatic: bool)
+    -> Result<Option<Suspension>, Error>
+{
     let started = now();
     let saved = locked(|scheduler, cs| {
         let thread = scheduler.running().ok_or(Error::Ownership)?;
@@ -372,6 +382,10 @@ pub fn resume(saved: ResumeToken, continuation: Continuation) -> Result<Status, 
         return Err(Error::Ownership);
     }
     require_task();
+    resume_bound(saved, continuation)
+}
+
+fn resume_bound(saved: ResumeToken, continuation: Continuation) -> Result<Status, Error> {
     if saved.continuation != continuation {
         return Err(Error::Stage);
     }
@@ -446,6 +460,12 @@ fn record_checkpoint(
         return Err(Error::Ownership);
     }
     require_task();
+    checkpoint_bound(ticket, progress, exit_report)
+}
+
+fn checkpoint_bound(
+    ticket: Ticket, progress: Progress, exit_report: Option<Option<u32>>,
+) -> Result<(Checkpoint, Option<Execution>), Error> {
     let result = locked(|scheduler, cs| {
         let thread = scheduler.running().ok_or(Error::Ownership)?;
         let mut state = STATE.borrow(cs).borrow_mut();
@@ -513,6 +533,10 @@ pub fn finish(ticket: Ticket) -> Result<(), Error> {
         return Err(Error::Ownership);
     }
     require_task();
+    finish_bound(ticket)
+}
+
+fn finish_bound(ticket: Ticket) -> Result<(), Error> {
     locked(|scheduler, cs| {
         let thread = scheduler.running().ok_or(Error::Ownership)?;
         let mut state = STATE.borrow(cs).borrow_mut();
@@ -541,6 +565,70 @@ pub fn finish(ticket: Ticket) -> Result<(), Error> {
         }
         Ok(())
     })
+}
+
+#[cfg(feature = "phase3-protected")]
+pub(super) fn protected_inference(worker: Thread, bytes: u16, op: u32, cmd: user::InferenceCommand)
+    -> Result<u32, user::Error>
+{
+    use user::InferenceOp;
+    let job = locked(|scheduler, cs| {
+        if scheduler.running() != Some(worker) {
+            return Err(user::Error::Denied);
+        }
+        STATE.borrow(cs).borrow().slots[worker.index()].job.ok_or(user::Error::Denied)
+    })?;
+    let execution = job.execution.ok_or(user::Error::Denied)?;
+    let ticket = job.ticket;
+    let token = ticket.generation.checked_mul(CAPACITY as u32)
+        .and_then(|generation| generation.checked_add(worker.index() as u32))
+        .ok_or(user::Error::Invalid)?;
+    if op == InferenceOp::Claim as u32 {
+        return if cmd.token == job.request.id { Ok(token) } else { Err(user::Error::Denied) };
+    }
+    if cmd.token != token {
+        return Err(user::Error::Denied);
+    }
+    let unit = u16::try_from(cmd.unit).map_err(|_| user::Error::Invalid)?;
+    let continuation = Continuation { completed_units: unit, activation_bytes: bytes };
+    let map_error = |error| match error {
+        Error::DeadlineMissed => user::Error::TimedOut,
+        Error::Stale | Error::Ownership => user::Error::Denied,
+        _ => user::Error::Invalid,
+    };
+    if op == InferenceOp::Begin as u32 {
+        return begin_bound(ticket, unit).map(|_| 0).map_err(map_error);
+    }
+    if op == InferenceOp::Resume as u32 {
+        return resume_bound(ResumeToken { ticket, continuation }, continuation)
+            .map(|status| if status == Status::Refining { 0 } else { 4 }).map_err(map_error);
+    }
+    if op == InferenceOp::Finish as u32 {
+        return finish_bound(ticket).map(|_| 0).map_err(map_error);
+    }
+    if op == InferenceOp::Clock as u32 {
+        return Ok(now());
+    }
+    if op != InferenceOp::Checkpoint as u32 || unit == 0 || unit > execution.planned_units() {
+        return Err(user::Error::Invalid);
+    }
+    let total = u32::from(execution.planned_units());
+    let remaining = u64::from(job.request.cpu_budget_cycles) * u64::from(total - u32::from(unit))
+        / u64::from(total);
+    let (measurement, updated) = checkpoint_bound(ticket, Progress {
+        stage: unit-1, completed_units: unit, remaining_cpu_cycles: remaining as u32,
+        pending_result_bytes: job.bytes, boundary: Boundary::KeepRunning,
+    }, Some((cmd.margin != u32::MAX).then_some(cmd.margin))).map_err(map_error)?;
+    let status = updated.unwrap().status;
+    let decision = match status {
+        Status::Refining => suspend_bound(ticket, continuation, true)
+            .map(|saved| u32::from(saved.is_some())).map_err(map_error),
+        Status::EarlyExited => Ok(2),
+        Status::Completed => Ok(3),
+        Status::DeadlineMissed => Ok(4),
+        _ => Err(user::Error::Invalid),
+    }?;
+    Ok((measurement.observed_cycles.min(u32::MAX >> 3) << 3) | decision)
 }
 
 pub fn snapshot(ticket: Ticket) -> Result<Snapshot, Error> {

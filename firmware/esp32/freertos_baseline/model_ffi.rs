@@ -6,6 +6,8 @@
 mod acoustic;
 #[path = "../../src/mnist.rs"]
 mod mnist;
+#[cfg(feature = "phase2-models")]
+mod phase2_ffi;
 
 use acoustic::{Layer, Network};
 use core::{panic::PanicInfo, sync::atomic::{AtomicBool, Ordering}};

@@ -11,7 +11,8 @@ import struct
 from capture import interrupted, sram_symbol
 from phase2_resume_audit import resume_cost, verify_resumed
 from phase2_unified_audit import MODES, describe_unified, verify_unified
-from phase2_resource_audit import verify_resources
+from phase2_resource_audit import verify_protection, verify_resources
+from phase3_native_f407_audit import native_memory, verify_native
 from stm32f4 import (
     DEFAULT_LOCK, FLASH, board_session, freeze, openocd, program, read, require, sha, tclpath, uid_guard,
 )
@@ -61,31 +62,46 @@ def describe(rows):
 
 
 def run(args):
-    args.unified = args.unified or args.resources
+    args.protected = args.protected or args.sustain
+    args.unified = args.unified or args.resources or args.protected or args.fine or args.formal
+    with_resources = args.resources or args.protected or args.formal
     assets = read(args.assets / "assets.json")
     require(all(sha(args.assets / file) == digest for file, digest in assets.items()), "Fixtures differ")
     oracle = read(args.assets / "oracle.json")
     build = args.build
     image = build / "workload.bin"
-    symbol = ("HEPHA_PHASE2_UNIFIED" if args.unified
+    symbol = ("HEPHA_PHASE3_NATIVE" if args.native else "HEPHA_PHASE2_UNIFIED" if args.unified
               else "HEPHA_PHASE2_RESUME" if args.resume else "HEPHA_PHASE2_EXIT")
-    with_trace = args.resume or args.unified
+    with_trace = args.resume or args.unified or args.native
     address, size, _ = sram_symbol(build, (symbol,))
     binding = dict(firmware_sha256=sha(image), elf_sha256=sha(build / "workload.elf"),
                    symbols_sha256=sha(build / "symbols.txt"), source_sha256=sha(args.source),
                    assets=assets, witness=[address, size])
+    if args.native:
+        binding["native_os"] = args.native
+        binding["native_model_binding"] = sha(build / "inference-binding.txt")
     if with_trace:
         trace_address, trace_size, _ = sram_symbol(build, ("HEPHA_COORDINATION_TRACE",))
         binding["trace"] = [trace_address, trace_size]
-    if args.resources:
+    if with_resources:
         resource_address, resource_size, _ = sram_symbol(build, ("HEPHA_PHASE2_RESOURCES",))
         binding["resources"] = [resource_address, resource_size]
+    if args.formal or args.sustain:
+        binding["study"] = "protected-endurance" if args.sustain else "formal-unified"
+    if args.protected:
+        protection_address, protection_size, _ = sram_symbol(build, ("HEPHA_PHASE3_PROTECTION",))
+        binding["protection"] = [protection_address, protection_size]
 
     def verified(raw):
         data = raw.read_bytes()
         if with_trace:
-            if args.resources:
-                return verify_unified(data, raw.with_suffix(".trace").read_bytes(), oracle, with_sensor=True)
+            if args.native:
+                return verify_native(data, raw.with_suffix(".trace").read_bytes(), oracle)
+            if args.fine:
+                return verify_unified(data, raw.with_suffix(".trace").read_bytes(), oracle, fine=True)
+            if with_resources:
+                return verify_unified(data, raw.with_suffix(".trace").read_bytes(), oracle, with_sensor=True,
+                                      protected=args.protected, fine=args.sustain, formal=args.formal)
             decoder = verify_unified if args.unified else verify_resumed
             return decoder(data, raw.with_suffix(".trace").read_bytes(), oracle)
         return verify(data, oracle)
@@ -94,8 +110,10 @@ def run(args):
         value = dict(reset=reset, sha256=sha(raw))
         if with_trace:
             value["trace_sha256"] = sha(raw.with_suffix(".trace"))
-        if args.resources:
+        if with_resources:
             value["resource_sha256"] = sha(raw.with_suffix(".resources"))
+        if args.protected:
+            value["protection_sha256"] = sha(raw.with_suffix(".protection"))
         return value
     def restoration(directory, plan):
         restore, = directory.glob("connection-*/restored.json")
@@ -113,10 +131,42 @@ def run(args):
         binding["reused_first"] = {"protocol_sha256": sha(args.reuse_first / "protocol.json"),
                                     "capture": receipt(raw, 1)}
         previous.append((args.reuse_first, 1))
+    if args.reuse_run:
+        directory = args.reuse_run
+        plan = read(directory / "protocol.json")
+        require(all(plan.get(key) == value for key, value in binding.items()), "Reused image or inputs differ")
+        if args.reuse_recovery:
+            recovery = read(args.reuse_recovery)
+            backup = Path(recovery["restored_from"])
+            require(backup.parent.parent.resolve() == directory.resolve()
+                    and read(directory / "chip.json") == plan["uid"]
+                    and recovery["original_reset_run"]
+                    and recovery["flash_sha256"] == sha(backup) == plan["original_flash"],
+                    "Recovery record does not identify the interrupted acquisition")
+        else:
+            restoration(directory, plan)
+        receipts = []
+        for reset in range(1, plan["resets"] + 1):
+            raw = directory / f"reset-{reset}.bin"
+            if not raw.with_suffix(".json").is_file():
+                break
+            recorded = receipt(raw, reset)
+            require(read(raw.with_suffix(".json")) == recorded, "Reused capture hash differs")
+            verified(raw)
+            receipts.append(recorded)
+            previous.append((directory, reset))
+        require(receipts and (args.replay or len(previous) < args.resets),
+                "Expected a nonempty prefix and remaining resets")
+        binding["reused_run"] = dict(protocol_sha256=sha(directory / "protocol.json"), captures=receipts,
+                                     recovery_sha256=sha(args.reuse_recovery) if args.reuse_recovery else None)
     if not args.replay:
         board = read(args.board_reference)
+        if args.reuse_run:
+            reused_plan = read(args.reuse_run / "protocol.json")
+            require(all(board[key] == reused_plan[key] for key in ("uid", "original_flash"))
+                    and args.delay_ms == reused_plan["delay_ms"], "Reused board or reset delay differs")
         plan = dict(binding, uid=board["uid"], original_flash=board["original_flash"],
-                    resets=3-len(previous), delay_ms=args.delay_ms, clock_hz=HZ)
+                    resets=args.resets-len(previous), delay_ms=args.delay_ms, clock_hz=HZ)
         args.output.mkdir(parents=True, exist_ok=False)
         freeze(args.output / "protocol.json", plan)
         signal.signal(signal.SIGTERM, interrupted)
@@ -127,14 +177,18 @@ def run(args):
                 raw = args.output / "reset-{}.bin".format(reset)
                 command = ("reset halt; " + guard
                            + "verify_image {} {:#x} bin; resume; ".format(tclpath(image), FLASH)
-                           + "sleep {}; halt; reg pc; mdw 0xe000ed28 4; ".format(args.delay_ms)
+                           + ("wait_halt {}; reg pc; mdw 0xe000ed28 4; " if args.sustain
+                              else "sleep {}; halt; reg pc; mdw 0xe000ed28 4; ").format(args.delay_ms)
                            + "dump_image {} {:#x} {}".format(tclpath(raw), address, size))
                 if with_trace:
                     command += "; dump_image {} {:#x} {}".format(
                         tclpath(raw.with_suffix(".trace")), trace_address, trace_size)
-                if args.resources:
+                if with_resources:
                     command += "; dump_image {} {:#x} {}".format(
                         tclpath(raw.with_suffix(".resources")), resource_address, resource_size)
+                if args.protected:
+                    command += "; dump_image {} {:#x} {}".format(
+                        tclpath(raw.with_suffix(".protection")), protection_address, protection_size)
                 openocd(raw.with_suffix(".log"), command, timeout=args.delay_ms//1000+25)
                 freeze(raw.with_suffix(".json"), receipt(raw, reset))
                 verified(raw)
@@ -143,28 +197,38 @@ def run(args):
     restoration(args.output, plan)
     per_reset, all_rows = {}, []
     resources = []
-    labels = MODES if args.unified else ("continuous", "suspend-resume") if args.resume else ("full", "quality-gated")
-    describe_arm = describe_unified if args.unified else describe
+    labels = (("uart-first",) if args.native else MODES if args.unified else
+              ("continuous", "suspend-resume") if args.resume else ("full", "quality-gated"))
+    describe_arm = describe_unified if args.unified or args.native else describe
     captures = previous + [(args.output, r) for r in range(1, plan["resets"]+1)]
     for reset, (directory, raw_reset) in enumerate(captures, 1):
         raw = directory / "reset-{}.bin".format(raw_reset)
         require(read(raw.with_suffix(".json")) == receipt(raw, raw_reset), "Capture hash differs")
         workspace, rows = verified(raw)
-        if args.resources:
-            resources.append(verify_resources(raw.with_suffix(".resources").read_bytes(),
-                raw.with_suffix(".trace").read_bytes(), rows, image.stat().st_size))
+        if with_resources:
+            passes = 640 if args.sustain else 1 if args.protected else 3 if args.formal else 20
+            stats = verify_resources(raw.with_suffix(".resources").read_bytes(),
+                raw.with_suffix(".trace").read_bytes(), rows, image.stat().st_size,
+                passes=passes, protected=args.protected)
+            if args.protected:
+                stats["protection"] = verify_protection(raw.with_suffix(".protection").read_bytes(), rows, passes)
+            require(not args.sustain or stats["seconds"] >= 1800, "Endurance run lasted under 30 minutes")
+            resources.append(stats)
+        if args.native:
+            stats = native_memory(raw.read_bytes())
+            if stats is not None:
+                resources.append(stats)
         all_rows.extend(dict(row, reset=reset) for row in rows)
-        per_reset[str(reset)] = {arm: describe_arm([r for r in rows if r["policy"] == policy])
-                                 for policy, arm in enumerate(labels)}
-    result = dict(resets=len(captures), cases=len(rows)//len(labels),
-                  per_reset=per_reset, arms={
-                      arm: describe_arm([r for r in all_rows if r["policy"] == policy])
-                      for policy, arm in enumerate(labels)})
+        per_reset[str(reset)] = {arm: describe_arm(group) for policy, arm in enumerate(labels)
+                                 for group in ([r for r in rows if r["policy"] == policy],) if group}
+    result = dict(resets=len(captures), cases=(6 if args.native else len(rows)//len(labels)),
+                  per_reset=per_reset, arms={arm: describe_arm(group) for policy, arm in enumerate(labels)
+                      for group in ([r for r in all_rows if r["policy"] == policy],) if group})
     if workspace is not None:
         result["activation_workspace_bytes"] = workspace
     if args.resume:
         result["continuation"] = resume_cost(all_rows)
-    if args.resources:
+    if resources:
         result["resources_per_reset"] = resources
     freeze(args.output / "verified.json", dict(summary=result, records=all_rows))
     print(json.dumps({k: v for k, v in result.items() if k != "per_reset"}, indent=2))
@@ -178,13 +242,24 @@ if __name__ == "__main__":
     cli.add_argument("--reference-backup", type=Path)
     cli.add_argument("--lock", type=Path, default=DEFAULT_LOCK)
     cli.add_argument("--delay-ms", type=int, default=24000)
+    cli.add_argument("--resets", type=int, choices=range(1, 11), default=3)
     cli.add_argument("--replay", action="store_true")
     study = cli.add_mutually_exclusive_group()
     study.add_argument("--resume", action="store_true")
     study.add_argument("--unified", action="store_true")
     study.add_argument("--resources", action="store_true")
-    cli.add_argument("--reuse-first", type=Path)
+    study.add_argument("--protected", action="store_true")
+    study.add_argument("--fine", action="store_true")
+    study.add_argument("--native", choices=("FreeRTOS", "Zephyr", "RT-Thread"))
+    study.add_argument("--formal", action="store_true")
+    study.add_argument("--sustain", action="store_true")
+    reuse = cli.add_mutually_exclusive_group()
+    reuse.add_argument("--reuse-first", type=Path)
+    reuse.add_argument("--reuse-run", type=Path)
+    cli.add_argument("--reuse-recovery", type=Path)
     args = cli.parse_args()
+    if args.reuse_recovery and not args.reuse_run:
+        cli.error("--reuse-recovery requires --reuse-run")
     if not args.replay and not args.board_reference:
         cli.error("capture requires the pinned board reference")
     run(args)

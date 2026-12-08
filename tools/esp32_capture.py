@@ -16,6 +16,7 @@ import tempfile
 import time
 
 from capture import classify, refine
+from phase3_esp_batch import verify_batch
 from stm32f4 import freeze, read, require, sha
 from tinyml_capture import oracle
 
@@ -86,7 +87,8 @@ def command_frame(trial, sweep=False):
                     for i in range(3 if sweep and trial == 5 else 1))
 
 
-def capture(port, output, pipeline_rx=False, sweep=False, migrate=False):
+def capture(port, output, pipeline_rx=False, sweep=False, migrate=False, batch=False,
+            endurance=False, only_w7=False):
     import serial
 
     device = serial.Serial(port=None, baudrate=115200, timeout=0.10)
@@ -99,7 +101,7 @@ def capture(port, output, pipeline_rx=False, sweep=False, migrate=False):
         time.sleep(0.15)
         device.reset_input_buffer()
         device.rts = False
-        deadline = time.monotonic() + 18
+        deadline = time.monotonic() + (2100 if endurance else 180 if batch else 18)
         end = b""
         requests = 0
         with output.open("xb") as file:
@@ -108,12 +110,15 @@ def capture(port, output, pipeline_rx=False, sweep=False, migrate=False):
                 file.write(block)
                 if pipeline_rx and block.startswith(PREFIX + b"REQUEST "):
                     trial = int(block[len(PREFIX) + 8:].strip())
-                    require(trial == requests < (6 if migrate else len(SWEEP_MODELS) if sweep else 8),
+                    valid = (trial == (6 if only_w7 else requests % len(SWEEP_MODELS)) if batch
+                             else trial == requests < (6 if migrate else len(SWEEP_MODELS) if sweep else 8))
+                    require(valid,
                             "Unregistered serial input request")
-                    device.write(command_frame(trial, sweep))
+                    device.write(command_frame(trial, sweep or batch))
                     requests += 1
                 end = (end + block)[-2048:]
-                if PREFIX + b"DONE " in end or PREFIX + b"FAIL" in end:
+                done = b"BATCH-DONE " if batch else b"DONE "
+                if PREFIX + done in end or PREFIX + b"FAIL" in end:
                     break
     finally:
         device.close()
@@ -282,11 +287,17 @@ def sweep_oracles(image, speech):
     return expected, checksums
 
 
-def verify_pipeline(path, expected, pipeline_rx=False, freertos=False, sweep=False, migrate=False):
+def verify_pipeline(path, expected, pipeline_rx=False, freertos=False, sweep=False, migrate=False, holdout=False,
+                    speech_burst=False):
     header, footer = None, None
     flows, trace, frames = [], [], []
-    receive, moves, tx_cores = {}, {}, {}
-    startup = b"MIGRATE " if migrate else b"PHASE2 " if sweep else b"FREERTOS-FLOW " if freertos else b"PIPELINE "
+    receive, moves, tx_cores, units, burst = {}, {}, {}, {}, {}
+    if migrate:
+        startup = b"MIGRATE "
+    elif sweep:
+        startup = b"FREERTOS-PHASE2 " if freertos else b"PHASE2 "
+    else:
+        startup = b"FREERTOS-FLOW " if freertos else b"PIPELINE "
     models = (3,) * 6 if migrate else SWEEP_MODELS if sweep else tuple(2 + ((t ^ t//2) & 1) for t in range(8))
     jobs = sum(models)
     for line in path.read_bytes().splitlines():
@@ -305,6 +316,14 @@ def verify_pipeline(path, expected, pipeline_rx=False, freertos=False, sweep=Fal
             trial, flight, released = map(int, line[len(PREFIX) + 5:].split())
             require(trial not in moves, "Duplicate migration witness")
             moves[trial] = (flight, released)
+        elif speech_burst and line.startswith(PREFIX + b"SPEECH-BURST "):
+            trial, count, digest = map(int, line[len(PREFIX)+13:].split())
+            require(trial not in burst, "Duplicate speech burst")
+            burst[trial] = (count, digest)
+        elif holdout and line.startswith(PREFIX + b"MOVE-UNIT "):
+            trial, unit = map(int, line[len(PREFIX) + 10:].split())
+            require(trial not in units and 0 <= unit < 23, "Invalid committed unit")
+            units[trial] = unit
         elif migrate and line.startswith(PREFIX + b"TXCORE "):
             trial, model, core = map(int, line[len(PREFIX) + 7:].split())
             require((trial, model) not in tx_cores and core in (0, 1), "Invalid UART core witness")
@@ -316,7 +335,7 @@ def verify_pipeline(path, expected, pipeline_rx=False, freertos=False, sweep=Fal
         elif line.startswith(PREFIX + b"FAIL"):
             raise ValueError(line.decode(errors="replace"))
     if freertos:
-        valid_header = header == (240_000_000, 1000, 20) and not trace
+        valid_header = header == (240_000_000, 1000, jobs) and not trace
     else:
         valid_header = (header and len(header) == 6 and header[:2] == (240_000_000, 1000)
                         and min(header[2:4]) > 0 and header[4:] == (len(trace), 0))
@@ -328,6 +347,13 @@ def verify_pipeline(path, expected, pipeline_rx=False, freertos=False, sweep=Fal
     if migrate:
         require(set(moves) == set(range(len(models))) and set(tx_cores) == set(expected_jobs),
                 "Missing migration or UART worker witnesses")
+    if speech_burst:
+        reference = 2_166_136_261
+        for i in range(64):
+            for value in expected["speech"][(13+i)%24]["full"]:
+                reference = ((reference ^ value)*16_777_619) & 0xffffffff
+        require(burst == {trial: (64, reference) for trial in (3, 4, 5)},
+                "Late-target speech outputs or offered jobs differ")
     inputs = list(expected.values())
     results = []
     require([(line[0], line[1]) for line in flows] == expected_jobs, "Missing or duplicate pipeline job")
@@ -342,14 +368,18 @@ def verify_pipeline(path, expected, pipeline_rx=False, freertos=False, sweep=Fal
             require((not flight or mode == "dynamic") and release <= a_release,
                     "Unexpected migration or camera release time")
             if model == 0:
-                require(a_release <= began and (a_release-release >= 89_000 if phase else a_release-release < 1000),
-                        "Camera A release phase differs")
+                offset = a_release - release
+                phase_ok = ((125_000 <= offset < 130_000 if phase else offset < 4_000) if holdout
+                            else (offset >= 89_000 if phase else offset < 1000))
+                require(a_release <= began and phase_ok, "Camera A release phase differs")
             elif model == 2:
                 began_core = int(mode == "fixed-app")
                 expected_core = int(began_core or bool(flight))
         if sweep or migrate:
-            sample = expected["speech" if bank else "image"][(phase if migrate else trial) + int(model == 2)]
-            early = sample["eligible"] and (model == 0 or model == 1 and trial != 6)
+            index = [8, 13][phase] if holdout else phase if migrate else trial
+            sample = expected["speech" if bank else "image"][index + int(model == 2)]
+            early = sample["eligible"] and (model == 0 or model == 1 and trial != 6
+                                             and not (holdout and phase))
             prediction = tuple(sample["early" if early else "full"])
             require(label == sample["label"], "Sweep result failed label verification")
         else:
@@ -367,7 +397,7 @@ def verify_pipeline(path, expected, pipeline_rx=False, freertos=False, sweep=Fal
                             sequence=seq, models=models[trial]))
         if pipeline_rx:
             require(release < receive[trial] <= control, "UART packet was not consumed before the decision")
-            results[-1]["rx_read_complete" if freertos else "rx_irq"] = receive[trial]
+            results[-1]["rx_read_complete" if freertos and not sweep else "rx_irq"] = receive[trial]
         if sweep or migrate:
             deadline = {0: 175_000, 1: 40_000}.get(model, 350_000) if trial == 6 else 350_000
             if trial == 6 and model == 2:
@@ -377,6 +407,9 @@ def verify_pipeline(path, expected, pipeline_rx=False, freertos=False, sweep=Fal
                                uart_on_time=tc-max(end, receive[trial]) <= 20_000,
                                uart_response_us=tc-max(end, receive[trial]))
         if migrate:
+            if holdout:
+                require(bool(units[trial]) == bool(flight), "The migration unit lacks a transfer")
+                results[-1]["move_unit"] = units[trial] if model == 2 else 0
             results[-1].update(policy=mode, phase="staggered" if phase else "simultaneous",
                                model_start_core=began_core, uart_core=tx_cores[trial, model],
                                camera_a_release=a_release,
@@ -386,7 +419,8 @@ def verify_pipeline(path, expected, pipeline_rx=False, freertos=False, sweep=Fal
         a["wire_complete"] <= b["tx_start"] for a, b in zip(sent, sent[1:])),
         "Pipeline UART transmissions overlap or have inconsistent sequence numbers")
     if freertos:
-        return results, dict(observation="model start/end, task core, RX read completion and UART endpoint")
+        rx = "RX FIFO threshold IRQ" if sweep else "RX read completion"
+        return results, dict(observation=f"model start/end, task core, {rx} and UART endpoint")
     require(all(a[0] <= b[0] for a, b in zip(trace, trace[1:])), "Mixed pipeline trace is unordered")
     for r in results:
         began_core = r.get("model_start_core", r["core"])
@@ -417,9 +451,9 @@ def verify_pipeline(path, expected, pipeline_rx=False, freertos=False, sweep=Fal
 
 
 def verify_run(raw, expected, smp=False, freertos=False, pipeline=False, pipeline_rx=False,
-               sweep=False, migrate=False):
+               sweep=False, migrate=False, holdout=False, speech_burst=False):
     if pipeline:
-        return verify_pipeline(raw, expected, pipeline_rx, freertos, sweep, migrate)
+        return verify_pipeline(raw, expected, pipeline_rx, freertos, sweep, migrate, holdout, speech_burst)
     if smp:
         return verify_smp(raw, expected, freertos)
     return (verify_tinyml(raw, expected) if expected else verify_uart(raw)), None
@@ -432,6 +466,32 @@ def replay(build, output, expected, oracle_hashes):
     proof = read(output / "restored.json")
     require(proof["flash_sha256"] == plan["original_sha256"], "ESP32 recovery proof differs")
     require(plan.get("oracle_sha256") == oracle_hashes, "ESP32 model oracle binding differs")
+    if plan.get("phase3_batch"):
+        datasets = []
+        for reset in range(1, plan["resets"]+1):
+            raw = output / f"reset-{reset}.uart"
+            require(sha(raw) == read(raw.with_suffix(".json"))["sha256"], "Batch trace digest differs")
+            datasets.append(verify_batch(raw, expected, plan.get("freertos", False), plan["endurance"],
+                                         plan.get("phase3_native_handoff", False),
+                                         plan.get("phase3_overload", False), plan.get("phase3_w7", False),
+                                         plan.get("phase3_runtime", not plan.get("freertos", False)
+                                                  and plan.get("phase3_w7", False))))
+        totals = {}
+        clocks = {case: ("window_us", "model_us", "rx_irq_to_wire_us", "uart_service_us")
+                  for case in datasets[0]["workloads"]}
+        for case, metrics in clocks.items():
+            trials = [d["workloads"][case] for d in datasets]
+            counts = ("windows", "released", "admitted", "rejected", "failed", "cancelled", "model_late",
+                      "uart_late", "early", "incorrect", "effective", "joint_on_time", "joint_on_time_correct",
+                      "migrations")
+            totals[case] = {key: sum(t[key] for t in trials) for key in counts}
+            totals[case]["median_reset_us"] = {key: {q: median(t[key][q] for t in trials)
+                for q in ("p50", "p95", "maximum")} for key in metrics}
+        result = dict(resets=plan["resets"], native=plan.get("freertos", False), endurance=plan["endurance"],
+                      total_elapsed_us=sum(d["elapsed_us"] for d in datasets), workloads=totals)
+        freeze(output / "verified.json", dict(summary=result, per_reset=datasets))
+        print(json.dumps(result, indent=2))
+        return
     rows = []
     traces = {}
     for reset in range(1, plan["resets"] + 1):
@@ -439,7 +499,9 @@ def replay(build, output, expected, oracle_hashes):
         require(sha(raw) == read(raw.with_suffix(".json"))["sha256"], "ESP32 serial capture hash differs")
         verified, trace = verify_run(raw, expected, plan.get("smp", False), plan.get("freertos", False),
                                      plan.get("pipeline", False), plan.get("pipeline_rx", False),
-                                     plan.get("phase2_sweep", False), plan.get("phase2_migrate", False))
+                                     plan.get("phase2_sweep", False), plan.get("phase2_migrate", False),
+                                     plan.get("phase3_placement_holdout", False),
+                                     plan.get("phase3_late_target", False))
         rows.extend(dict(row, reset=reset) for row in verified)
         if trace is not None:
             traces[str(reset)] = trace
@@ -457,6 +519,10 @@ def replay(build, output, expected, oracle_hashes):
                     joint_on_time=sum(all(r["model_on_time"] and r["uart_on_time"] for r in w) for w in windows),
                     median_completion_us=median(max(r["wire_complete"]-r["release"] for r in w) for w in windows))
         result = dict(resets=plan["resets"], clock_hz=240_000_000, frames=len(rows), phases=groups)
+        if plan.get("phase3_placement_holdout"):
+            result["move_units"] = [r["move_unit"] for r in rows if r["move_unit"]]
+        if plan.get("phase3_late_target"):
+            result["additional_speech_jobs"] = 64*3*plan["resets"]
         freeze(output / "dispatch-traces.json", traces)
     elif plan.get("phase2_sweep"):
         groups = {}
@@ -504,7 +570,16 @@ def replay(build, output, expected, oracle_hashes):
 
 
 def run(args):
-    if args.phase2_sweep or args.phase2_migrate:
+    args.phase2_sweep = args.phase2_sweep or args.phase2_native
+    args.phase3_placement_holdout = args.phase3_placement_holdout or args.phase3_late_target
+    args.phase2_migrate = args.phase2_migrate or args.phase3_placement_holdout
+    runtime = args.phase3_runtime_endurance or args.phase3_w7
+    args.phase3_endurance = args.phase3_endurance or args.phase3_runtime_endurance
+    args.phase3_w7 = args.phase3_w7 or args.phase3_native_w7
+    args.phase3_native = args.phase3_native or args.phase3_native_handoff or args.phase3_native_w7
+    batch = (args.phase3_batch or args.phase3_native or args.phase3_endurance
+             or args.phase3_overload or args.phase3_w7)
+    if args.phase2_sweep or args.phase2_migrate or batch:
         require(args.phase2_images and args.phase2_speech, "Sweep requires both verified fixture sets")
         expected, oracle_hashes = sweep_oracles(args.phase2_images, args.phase2_speech)
     else:
@@ -513,9 +588,9 @@ def run(args):
         replay(args.build, args.output, expected, oracle_hashes)
         return
     smp = args.smp or args.freertos_smp
-    pipeline_rx = args.pipeline_rx or args.pipeline_freertos or args.phase2_sweep or args.phase2_migrate
+    pipeline_rx = args.pipeline_rx or args.pipeline_freertos or args.phase2_sweep or args.phase2_migrate or batch
     pipeline = args.pipeline or pipeline_rx
-    freertos = args.freertos_smp or args.pipeline_freertos
+    freertos = args.freertos_smp or args.pipeline_freertos or args.phase2_native or args.phase3_native
     require(not (smp or pipeline) or expected, "A multicore run requires the original model oracles")
     images = {name: sha(args.build / name) for name in IMAGES}
     args.output.mkdir(parents=True, exist_ok=False)
@@ -536,12 +611,31 @@ def run(args):
         if pipeline:
             plan["pipeline"] = True
         if pipeline_rx:
-            plan.update(pipeline_rx=True, rx_commands_hex=[command_frame(i, args.phase2_sweep).hex()
-                for i in range(6 if args.phase2_migrate else len(SWEEP_MODELS) if args.phase2_sweep else 8)])
+            plan.update(pipeline_rx=True, rx_commands_hex=[command_frame(i, args.phase2_sweep or batch).hex()
+                for i in ([6] if args.phase3_w7 else
+                          range(6 if args.phase2_migrate else len(SWEEP_MODELS) if args.phase2_sweep or batch else 8))])
         if args.phase2_sweep:
             plan["phase2_sweep"] = True
         if args.phase2_migrate:
             plan["phase2_migrate"] = True
+        if args.phase3_placement_holdout:
+            plan.update(phase3_placement_holdout=True, image_indices=[8, 13], a_offset_us=[0, 125_000],
+                        audio_offset_us=[0, 24_000], late_policy="continue-late")
+        if args.phase3_late_target:
+            plan.update(phase3_late_target=True, background_speech_jobs_in_staggered_window=64)
+        if args.phase3_native_handoff:
+            plan["phase3_native_handoff"] = True
+        if args.phase3_w7:
+            plan["phase3_w7"] = True
+        if runtime:
+            plan["phase3_runtime"] = True
+        if args.phase3_overload:
+            plan.update(phase3_overload=True, w7_model_deadline_us=[175_000, 2_000, 70_000])
+        if batch:
+            plan.update(phase3_batch=True, endurance=args.phase3_endurance,
+                        epochs=None if args.phase3_endurance else 100,
+                        seed_order="(workload + episode * 7) % 23",
+                        late_policy="continue-late", schedule="isolated W7 windows" if args.phase3_w7 else "7 sequential mixed workload windows")
         freeze(args.output / "protocol.json", plan)
         try:
             commands(args, args.output / "program.log", "write_flash", "0x1000",
@@ -549,10 +643,16 @@ def run(args):
                      "0x10000", str(args.build / IMAGES[2]))
             for reset in range(1, args.resets + 1):
                 raw = args.output / f"reset-{reset}.uart"
-                capture(args.port, raw, pipeline_rx, args.phase2_sweep, args.phase2_migrate)
+                capture(args.port, raw, pipeline_rx, args.phase2_sweep, args.phase2_migrate,
+                        batch, args.phase3_endurance, args.phase3_w7)
                 freeze(raw.with_suffix(".json"), dict(reset=reset, sha256=sha(raw)))
-                verify_run(raw, expected, smp, freertos, pipeline, pipeline_rx,
-                           args.phase2_sweep, args.phase2_migrate)
+                if batch:
+                    verify_batch(raw, expected, freertos, args.phase3_endurance,
+                                 args.phase3_native_handoff, args.phase3_overload, args.phase3_w7, runtime)
+                else:
+                    verify_run(raw, expected, smp, freertos, pipeline, pipeline_rx,
+                               args.phase2_sweep, args.phase2_migrate, args.phase3_placement_holdout,
+                               args.phase3_late_target)
         finally:
             # Keep the persistent backup and attempt recovery even if a run fails.
             signal.signal(signal.SIGINT, signal.SIG_IGN)
@@ -584,9 +684,20 @@ if __name__ == "__main__":
     study.add_argument("--pipeline-rx", action="store_true")
     study.add_argument("--pipeline-freertos", action="store_true")
     study.add_argument("--phase2-sweep", action="store_true")
+    study.add_argument("--phase2-native", action="store_true")
     study.add_argument("--phase2-migrate", action="store_true")
+    study.add_argument("--phase3-placement-holdout", action="store_true")
+    study.add_argument("--phase3-late-target", action="store_true")
+    study.add_argument("--phase3-batch", action="store_true")
+    study.add_argument("--phase3-native", action="store_true")
+    study.add_argument("--phase3-endurance", action="store_true")
+    study.add_argument("--phase3-native-handoff", action="store_true")
+    study.add_argument("--phase3-runtime-endurance", action="store_true")
+    study.add_argument("--phase3-overload", action="store_true")
+    study.add_argument("--phase3-w7", action="store_true")
+    study.add_argument("--phase3-native-w7", action="store_true")
     cli.add_argument("--flash-baud", type=int, choices=(115200, 230400, 460800), default=460800)
-    cli.add_argument("--resets", type=int, default=3, choices=range(1, 4))
+    cli.add_argument("--resets", type=int, default=3, choices=range(1, 11))
     cli.add_argument("--replay", action="store_true")
     args = cli.parse_args()
     if not args.replay and not (args.port and args.mac and args.lock):

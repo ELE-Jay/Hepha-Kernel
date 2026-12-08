@@ -49,6 +49,16 @@ def build(args):
             binary, features = "hepha-unified-f407", "phase2-unified"
         if args.phase2_resources:
             binary, features = "hepha-unified-f407", "phase2-resources"
+        if args.phase3_protected:
+            binary, features = "hepha-unified-f407", "phase3-protected"
+        if args.phase3_ipc_timing:
+            binary, features = "hepha-unified-f407", "phase3-ipc-timing"
+        if args.phase3_fine:
+            binary, features = "hepha-unified-f407", "phase3-fine"
+        if args.phase3_formal:
+            binary, features = "hepha-unified-f407", "phase3-formal"
+        if args.phase3_sustain:
+            binary, features = "hepha-unified-f407", "phase3-sustain"
         feature = ["--features", features]
     if args.sensor_replay_dir:
         env["HEPHA_SENSOR_REPLAY_DIR"] = str(args.sensor_replay_dir.resolve())
@@ -94,6 +104,11 @@ if __name__ == "__main__":
     phase2.add_argument("--phase2-resume", action="store_true")
     phase2.add_argument("--phase2-unified", action="store_true")
     phase2.add_argument("--phase2-resources", action="store_true")
+    phase2.add_argument("--phase3-protected", action="store_true")
+    phase2.add_argument("--phase3-ipc-timing", action="store_true")
+    phase2.add_argument("--phase3-fine", action="store_true")
+    phase2.add_argument("--phase3-formal", action="store_true")
+    phase2.add_argument("--phase3-sustain", action="store_true")
     workload.add_argument("--sensor-replay-dir", type=Path)
     workload.add_argument("--vision-replay-dir", type=Path)
     cli.add_argument("--sensor-flash", action="store_true")
@@ -104,6 +119,8 @@ if __name__ == "__main__":
         cli.error("--sensor-flash requires --sensor-replay-dir")
     if args.vision_flash and not args.vision_replay_dir:
         cli.error("--vision-flash requires --vision-replay-dir")
-    if (args.phase2_resume or args.phase2_unified or args.phase2_resources) and not args.phase2_exit_dir:
+    if (args.phase2_resume or args.phase2_unified or args.phase2_resources
+            or args.phase3_protected or args.phase3_ipc_timing or args.phase3_fine or args.phase3_formal
+            or args.phase3_sustain) and not args.phase2_exit_dir:
         cli.error("Phase II variants require --phase2-exit-dir")
     build(args)

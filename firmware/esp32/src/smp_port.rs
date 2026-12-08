@@ -14,7 +14,7 @@ use esp_hal::{
 mod scheduler;
 use scheduler::{CAPACITY, IDLE_PRIORITY, Scheduler, Thread};
 #[cfg(feature = "phase2-sweep")]
-#[allow(dead_code)]
+#[allow(dead_code, unexpected_cfgs)]
 #[path = "../../src/kernel/inference.rs"]
 pub mod inference;
 
@@ -83,15 +83,23 @@ struct Shared {
     trace: [[u32; 4]; EVENTS],
     count: usize,
     overflow: usize,
+    #[cfg(feature = "phase3-batch")]
+    trace_paused: bool,
     #[cfg(feature = "phase2-migrate")]
     transfer: Option<Transfer>,
+    #[cfg(feature = "phase3-lookahead")]
+    registered: [[Option<RegisteredRelease>; CAPACITY]; 2],
 }
 
 static STATE: Mutex<RefCell<Shared>> = Mutex::new(RefCell::new(Shared {
     queues: [const { RunQueue::new() }; 2], used: 0, pro_irq: None, app_irq: None,
     trace: [[0; 4]; EVENTS], count: 0, overflow: 0,
+    #[cfg(feature = "phase3-batch")]
+    trace_paused: false,
     #[cfg(feature = "phase2-migrate")]
     transfer: None,
+    #[cfg(feature = "phase3-lookahead")]
+    registered: [[None; CAPACITY]; 2],
 }));
 
 #[repr(align(16))]
@@ -110,7 +118,24 @@ pub fn cpu() -> usize {
 }
 
 fn timestamp() -> u32 {
-    esp_hal::time::now().duration_since_epoch().to_micros() as u32
+    let read = || esp_hal::time::now().duration_since_epoch().to_micros() as u32;
+    let first = read();
+    #[cfg(feature = "phase3-placement-holdout")]
+    {
+        // Both cores hold the latch lock here. Reject an inconsistent
+        // hardware latch sample before using it for ordering or deadlines.
+        let mut previous = first;
+        for _ in 0..4 {
+            let current = read();
+            if current.wrapping_sub(previous) < 128 {
+                return current;
+            }
+            previous = current;
+        }
+        panic!("LACT did not produce a consistent timestamp");
+    }
+    #[cfg(not(feature = "phase3-placement-holdout"))]
+    first
 }
 
 pub fn time() -> u32 {
@@ -119,11 +144,19 @@ pub fn time() -> u32 {
 }
 
 fn emit(state: &mut Shared, kind: u32, task: Thread) {
+    emit_at(state, timestamp(), kind, task);
+}
+
+fn emit_at(state: &mut Shared, stamp: u32, kind: u32, task: Thread) {
+    #[cfg(feature = "phase3-batch")]
+    if state.trace_paused {
+        return;
+    }
     if state.count == EVENTS {
         state.overflow += 1;
         return;
     }
-    state.trace[state.count] = [timestamp(), cpu() as u32, kind, task.index() as u32];
+    state.trace[state.count] = [stamp, cpu() as u32, kind, task.index() as u32];
     state.count += 1;
 }
 
@@ -133,6 +166,34 @@ pub fn trace_len() -> (usize, usize) {
 
 pub fn trace_event(index: usize) -> [u32; 4] {
     locked(|state| state.trace[index])
+}
+
+#[cfg(feature = "phase3-batch")]
+pub fn pause_trace() {
+    locked(|state| state.trace_paused = true);
+}
+
+#[cfg(feature = "phase3-batch")]
+pub fn report_stack_use() {
+    let readings = locked(|state| state.queues.each_ref().map(|queue| {
+        queue.contexts.each_ref().map(|context| context.as_ref().map(|c| {
+            let first = (c.bottom+4..c.top).step_by(4)
+                .find(|&address| unsafe { (address as *const u32).read_volatile() != 0x51ea_39cf })
+                .unwrap_or(c.top);
+            ((c.top-c.bottom) as u32, (c.top-first) as u32)
+        }))
+    }));
+    unsafe extern "C" {
+        fn ets_printf(format: *const core::ffi::c_char, ...) -> core::ffi::c_int;
+    }
+    for (core, tasks) in readings.into_iter().enumerate() {
+        for (task, usage) in tasks.into_iter().enumerate() {
+            if let Some((reserved, used)) = usage {
+                unsafe { ets_printf(c"HEPHA ESP32 STACK %u %u %u %u\n".as_ptr(),
+                                     core as u32, task as u32, reserved, used) };
+            }
+        }
+    }
 }
 
 fn request_switch() {
@@ -162,6 +223,10 @@ pub fn spawn(core: usize, entry: Entry, bytes: usize, priority: u8) -> Task {
         let top = unsafe { bottom.add(bytes / 4) };
         let sp = unsafe { top.sub(4) };
         unsafe {
+            #[cfg(feature = "phase3-batch")]
+            for word in 1..bytes/4-16 {
+                bottom.add(word).write_volatile(0x51ea_39cf);
+            }
             bottom.write(STACK_GUARD);
             sp.sub(3).write(sp as u32);
         }
@@ -211,7 +276,10 @@ extern "C" fn tick(_: u32, _: &mut TrapFrame) {
         for _ in 0..intervals {
             queue.scheduler.advance_tick();
         }
-        if queue.scheduler.needs_switch() {
+        let core = cpu();
+        #[cfg(feature = "phase3-placement-holdout")]
+        release_due_jobs(state, core);
+        if state.queues[core].scheduler.needs_switch() {
             request_switch();
         }
     });
@@ -341,7 +409,8 @@ pub fn start_model(plan: inference::Plan, deadline: u32) {
         let queue = &mut state.queues[cpu()];
         let thread = queue.scheduler.running().unwrap();
         let mut execution = inference::Execution::admit(plan).unwrap();
-        assert_eq!(execution.start(now.wrapping_sub(deadline) as i32 > 0).unwrap(), inference::Status::Running);
+        assert_eq!(execution.start(!cfg!(any(feature = "phase3-batch", feature = "phase3-continuation"))
+            && now.wrapping_sub(deadline) as i32 > 0).unwrap(), inference::Status::Running);
         assert!(queue.models[thread.index()].replace(ModelJob {execution, deadline, started: now}).is_none());
     });
 }
@@ -355,7 +424,7 @@ pub fn model_boundary(unit: u16, margin: Option<u32>) -> inference::Status {
         let slot = &mut queue.models[thread.index()];
         let job = slot.as_mut().unwrap();
         let status = job.execution.checkpoint(unit, margin, now.wrapping_sub(job.started),
-                                              now.wrapping_sub(job.deadline) as i32 > 0).unwrap();
+            !cfg!(any(feature = "phase3-batch", feature = "phase3-continuation")) && now.wrapping_sub(job.deadline) as i32 > 0).unwrap();
         if status.terminal() {
             *slot = None;
             if status == inference::Status::EarlyExited {
@@ -378,6 +447,70 @@ struct Transfer {
     sent: u32,
 }
 
+#[cfg(feature = "phase3-lookahead")]
+#[derive(Clone, Copy)]
+struct RegisteredRelease {
+    at: u32,
+    work_us: u32,
+    #[cfg(feature = "phase3-placement-holdout")]
+    trigger: Option<Task>,
+}
+
+#[cfg(feature = "phase3-lookahead")]
+pub fn register_release(worker: Task, at: u32, work_us: u32) {
+    locked(|state| {
+        let slot = &mut state.registered[worker.core][worker.thread.index()];
+        assert!(slot.replace(RegisteredRelease { at, work_us,
+            #[cfg(feature = "phase3-placement-holdout")]
+            trigger: None,
+        }).is_none());
+    });
+}
+
+#[cfg(feature = "phase3-placement-holdout")]
+pub fn schedule_release(worker: Task, at: u32, work_us: u32) {
+    locked(|state| {
+        let slot = &mut state.registered[worker.core][worker.thread.index()];
+        assert!(slot.replace(RegisteredRelease { at, work_us, trigger: Some(worker) }).is_none());
+    });
+}
+
+#[cfg(feature = "phase3-placement-holdout")]
+pub fn registered_release(worker: Task) -> u32 {
+    locked(|state| {
+        let release = state.registered[worker.core][worker.thread.index()].unwrap();
+        assert!(release.trigger.is_none());
+        release.at
+    })
+}
+
+#[cfg(feature = "phase3-placement-holdout")]
+fn release_due_jobs(state: &mut Shared, core: usize) {
+    if !state.registered[core].iter().flatten().any(|job| job.trigger.is_some()) {
+        return;
+    }
+    let now = timestamp();
+    for index in 0..CAPACITY {
+        let worker = state.registered[core][index].as_mut().and_then(|job| {
+            if now.wrapping_sub(job.at) as i32 >= 0 {
+                job.trigger.take().inspect(|_| job.at = now)
+            } else {
+                None
+            }
+        });
+        if let Some(worker) = worker {
+            notify_locked(state, worker);
+        }
+    }
+}
+
+#[cfg(feature = "phase3-lookahead")]
+pub fn retire_release(worker: Task) {
+    locked(|state| {
+        assert!(state.registered[worker.core][worker.thread.index()].take().is_some());
+    });
+}
+
 #[cfg(feature = "phase2-migrate")]
 pub fn move_at_checkpoint(recipient: Task, request: u32, saved: inference::Continuation,
                           remaining_us: u32, publish_activation: impl FnOnce()) -> bool {
@@ -386,22 +519,36 @@ pub fn move_at_checkpoint(recipient: Task, request: u32, saved: inference::Conti
         let cpu = cpu();
         let queue = &state.queues[cpu];
         let thread = queue.scheduler.running().unwrap();
-        let source_busy = queue.scheduler.runnable_work() > 1;
+        #[cfg(not(feature = "phase3-lookahead"))]
+        let worthwhile = queue.scheduler.runnable_work() > 1;
+        #[cfg(feature = "phase3-lookahead")]
+        let worthwhile = state.registered[cpu].iter().enumerate()
+            .filter(|(i, _)| *i != thread.index())
+            .filter_map(|(_, release)| *release)
+            .any(|release| {
+                let until = (release.at.wrapping_sub(now) as i32).max(0) as u32;
+                inference::migration_gain(remaining_us, until, release.work_us, 300) >= 1_000
+            });
         let target_idle = state.queues[recipient.core].online
             && state.queues[recipient.core].scheduler.runnable_work() == 0;
         let job = state.queues[cpu].models[thread.index()].as_mut().unwrap();
         let slack = job.deadline.wrapping_sub(now) as i32;
         assert_eq!(job.execution.checkpoint(saved.completed_units, None,
-                                            now.wrapping_sub(job.started), slack < 0).unwrap(),
+            now.wrapping_sub(job.started), !cfg!(any(feature = "phase3-batch", feature = "phase3-continuation")) && slack < 0).unwrap(),
                    inference::Status::Refining);
-        if recipient.core != cpu && source_busy && target_idle && state.transfer.is_none()
+        if recipient.core != cpu && worthwhile && target_idle && state.transfer.is_none()
             && slack > remaining_us.saturating_add(1_000) as i32
         {
             job.execution.suspend(saved).unwrap();
             let model = state.queues[cpu].models[thread.index()].take().unwrap();
             publish_activation();
-            state.transfer = Some(Transfer { request, recipient, saved, model, sent: now });
-            emit(state, 4, thread);
+            let sent = if cfg!(feature = "phase3-lookahead") { timestamp() } else { now };
+            state.transfer = Some(Transfer { request, recipient, saved, model, sent });
+            if cfg!(feature = "phase3-lookahead") {
+                emit_at(state, sent, 4, thread);
+            } else {
+                emit(state, 4, thread);
+            }
             notify_locked(state, recipient);
             true
         } else {
@@ -426,16 +573,46 @@ pub fn resume_moved(request: u32, saved: inference::Continuation) -> Option<u32>
         }
         let mut transfer = state.transfer.take().unwrap();
         let job = &mut transfer.model;
-        let status = job.execution.resume(saved, now.wrapping_sub(job.deadline) as i32 > 0).unwrap();
+        let status = job.execution.resume(saved, !cfg!(any(feature = "phase3-batch", feature = "phase3-continuation"))
+            && now.wrapping_sub(job.deadline) as i32 > 0).unwrap();
         if status != inference::Status::Refining {
             return None;
         }
         assert_eq!(job.execution.start(false), Ok(inference::Status::Running));
         job.started = now;
         state.queues[cpu].models[thread.index()] = Some(transfer.model);
-        emit(state, 5, thread);
-        Some(now.wrapping_sub(transfer.sent))
+        let done = if cfg!(feature = "phase3-lookahead") {
+            let stamp = timestamp();
+            emit_at(state, stamp, 5, thread);
+            stamp
+        } else {
+            emit(state, 5, thread);
+            now
+        };
+        Some(done.wrapping_sub(transfer.sent))
     })
+}
+
+#[cfg(feature = "phase3-runtime")]
+pub fn notify_model_start(local: Task, peer: Task, competing: Task, peer_due: u32, due: u32,
+                          record_core: impl FnOnce(bool)) {
+    locked(|state| {
+        let source = &state.queues[local.core];
+        let remote = &state.queues[peer.core];
+        let earlier_local = (peer_due.wrapping_sub(due) as i32) < 0
+            && state.registered[competing.core][competing.thread.index()].is_some()
+            && source.scheduler.runnable_work() != 0;
+        let on_peer = earlier_local && remote.online && remote.scheduler.runnable_work() == 0;
+        record_core(on_peer);
+        if on_peer {
+            notify_locked(state, peer);
+        } else {
+            // Keep the native priority ordering when the two deadlines match.
+            let priority = if earlier_local { 12 } else { 10 };
+            state.queues[local.core].scheduler.set_worker_priority(local.thread, priority);
+            notify_locked(state, local);
+        }
+    });
 }
 
 #[cfg(feature = "phase2-migrate")]

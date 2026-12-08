@@ -8,6 +8,9 @@ publish = false
 path = "model_ffi.rs"
 crate-type = ["staticlib"]
 
+[features]
+phase2-models = []
+
 [profile.release]
 opt-level = "s"
 lto = true

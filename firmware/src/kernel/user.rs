@@ -27,12 +27,16 @@ pub struct Config {
     pub argument: u32,
     pub mailboxes: [Option<MailboxGrant>; MAILBOX_GRANTS],
     pub completion: Option<Thread>,
+    #[cfg(feature = "phase3-protected")]
+    pub inference_workspace: u16,
 }
 
 impl Config {
     pub const fn new(stack_bytes: usize) -> Self {
         Self { stack_bytes, arena_bytes: 0, argument: 0, mailboxes: [None; MAILBOX_GRANTS],
-               completion: None }
+               completion: None,
+               #[cfg(feature = "phase3-protected")]
+               inference_workspace: 0 }
     }
 }
 
@@ -141,6 +145,8 @@ struct Domain {
     completion: Option<Thread>,
     pending_receive: bool,
     exit: Option<Exit>,
+    #[cfg(feature = "phase3-protected")]
+    inference_workspace: u16,
 }
 
 static DOMAINS: Mutex<RefCell<[Option<Domain>; CAPACITY]>> =
@@ -188,6 +194,10 @@ pub fn spawn(entry: Entry, config: Config, priority: u8) -> Result<Task, SpawnEr
     if priority == IDLE_PRIORITY || !(FLASH.base..FLASH.base + FLASH.bytes).contains(&entry_pc) {
         return Err(SpawnError::InvalidConfig);
     }
+    #[cfg(feature = "phase3-protected")]
+    if usize::from(config.inference_workspace) > config.arena_bytes {
+        return Err(SpawnError::InvalidConfig);
+    }
     let stack_layout = region_layout(config.stack_bytes, 512)?;
     let arena_layout = if config.arena_bytes == 0 { None } else {
         Some(region_layout(config.arena_bytes, 32)?)
@@ -200,11 +210,20 @@ pub fn spawn(entry: Entry, config: Config, priority: u8) -> Result<Task, SpawnEr
         let arena = arena.map(Allocation::reserve);
         let top = stack.base + stack.bytes;
         let bottom = stack.base + stack.bytes / 8;
+        #[cfg(feature = "phase2-resources")]
+        unsafe {
+            let frame = top - (arch::SOFTWARE_WORDS + arch::BASIC_WORDS)*size_of::<u32>();
+            for address in (bottom..frame).step_by(size_of::<u32>()) {
+                (address as *mut u32).write_volatile(arch::STACK_PAINT);
+            }
+        }
         let args = [arena.map_or(1, |r| r.base) as u32, config.arena_bytes as u32, config.argument];
         let sp = unsafe { arch::initial_frame(top, entry as usize, exit as usize, args) };
         DOMAINS.borrow(cs).borrow_mut()[thread.index()] = Some(Domain {
             stack, arena, mailboxes: config.mailboxes, completion: config.completion,
             pending_receive: false, exit: None,
+            #[cfg(feature = "phase3-protected")]
+            inference_workspace: config.inference_workspace,
         });
         scheduler.add(thread, sp, bottom, top, priority);
         request_if_needed(scheduler);
@@ -369,6 +388,33 @@ const SLEEP: u32 = 2;
 const SEND: u32 = 3;
 const RECEIVE: u32 = 4;
 const WAIT_NOTIFICATION: u32 = 5;
+#[cfg(feature = "phase3-protected")]
+const INFERENCE: u32 = 6;
+
+#[cfg(feature = "phase3-protected")]
+#[derive(Clone, Copy)]
+#[repr(C)]
+pub struct InferenceCommand {
+    pub token: u32,
+    pub unit: u32,
+    pub margin: u32,
+}
+
+#[cfg(feature = "phase3-protected")]
+#[repr(u32)]
+pub enum InferenceOp {
+    Claim,
+    Begin,
+    Checkpoint,
+    Resume,
+    Finish,
+    Clock,
+}
+
+#[cfg(feature = "phase3-protected")]
+pub fn inference(op: InferenceOp, request: &InferenceCommand) -> Result<u32, Error> {
+    call(INFERENCE, op as u32, (request as *const InferenceCommand) as u32)
+}
 
 fn call(mut service: u32, mut arg: u32, extra: u32) -> Result<u32, Error> {
     unsafe { asm!("svc #0", inout("r0") service, inout("r1") arg, in("r2") extra) };
@@ -419,8 +465,45 @@ fn answer(frame: *mut u32, result: Result<u32, Error>) {
     }
 }
 
+#[cfg(feature = "phase3-protected")]
+fn inference_service(psp: usize, exc_return: u32) -> bool {
+    let dispatch = locked(|scheduler, cs| {
+        let current = scheduler.running()?;
+        let domains = DOMAINS.borrow(cs).borrow();
+        let domain = domains[current.index()].as_ref()?;
+        let frame = domain.frame(psp, exc_return)?;
+        let [service, op, address] = core::array::from_fn(|i| unsafe { frame.add(i).read_volatile() });
+        if service != INFERENCE {
+            return None;
+        }
+        let Some(arena) = domain.arena.filter(|_| domain.inference_workspace != 0) else {
+            return Some((frame, Err(Error::Denied)));
+        };
+        let address = address as usize;
+        if address % align_of::<InferenceCommand>() != 0 || address < arena.base
+            || !address.checked_add(size_of::<InferenceCommand>()).is_some_and(|end| end <= arena.base+arena.bytes)
+        {
+            return Some((frame, Err(Error::Invalid)));
+        }
+        let request = unsafe { (address as *const InferenceCommand).read_volatile() };
+        Some((frame, Ok((current, domain.inference_workspace, op, request))))
+    });
+    if let Some((frame, request)) = dispatch {
+        // Still in SVC, so PendSV cannot switch the caller before its result is written.
+        answer(frame, request.and_then(|(current, bytes, op, cmd)| {
+            super::coordination::protected_inference(current, bytes, op, cmd)
+        }));
+        return true;
+    }
+    false
+}
+
 #[unsafe(no_mangle)]
 extern "C" fn hepha_user_service(psp: usize, exc_return: u32) {
+    #[cfg(feature = "phase3-protected")]
+    if inference_service(psp, exc_return) {
+        return;
+    }
     locked(|scheduler, cs| {
         let current = scheduler.running().expect("syscall from a thread");
         let mut domains = DOMAINS.borrow(cs).borrow_mut();

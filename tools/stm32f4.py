@@ -11,6 +11,7 @@ import re
 import shutil
 import subprocess
 from tempfile import TemporaryDirectory, gettempdir
+from time import sleep
 
 
 FLASH = 0x08000000
@@ -58,12 +59,17 @@ def openocd(log, commands, timeout=30, work_size=0):
         "-c", "gdb_port disabled; tcl_port disabled; telnet_port disabled; "
         "reset_config none; init; " + CHIP_GUARD + commands + "; shutdown",
     ]
-    with log.open("xb") as stream:
-        proc = subprocess.run(cli, stdout=stream, stderr=subprocess.STDOUT, timeout=timeout)
-    output = log.read_text(errors="replace")
-    if proc.returncode or "Error:" in output:
-        raise RuntimeError("OpenOCD failed. See {}".format(log))
-    return output
+    for attempt in range(3):
+        with log.open("xb") as stream:
+            proc = subprocess.run(cli, stdout=stream, stderr=subprocess.STDOUT, timeout=timeout)
+        output = log.read_text(errors="replace")
+        if not proc.returncode and "Error:" not in output:
+            return output
+        # Only retry a failed probe open, before any target command ran.
+        if attempt == 2 or "Error: open failed\nin procedure 'init'" not in output:
+            raise RuntimeError("OpenOCD failed. See {}".format(log))
+        log.rename(log.with_name(f"{log.name}.usb-{attempt + 1}"))
+        sleep(2)
 
 
 def uid_guard(uid):
@@ -130,8 +136,11 @@ def board_session(root, original, chip, lock, verified_backup=None, writes_flash
         # the retained file can reference the existing persistent copy.
         with TemporaryDirectory(prefix="hepha-readback-") as tmp:
             captured = Path(tmp) / dest.name
-            digest = read_flash(captured, chip)
-            shutil.copyfile(captured.with_suffix(".log"), dest.with_suffix(".log"))
+            try:
+                digest = read_flash(captured, chip)
+            finally:
+                for log in captured.parent.glob(captured.stem + ".log*"):
+                    shutil.copyfile(log, session / log.name)
             require(digest == original and captured.read_bytes() == verified_backup.read_bytes(),
                     "Live Flash differs from the persistent backup")
         os.link(verified_backup, dest)

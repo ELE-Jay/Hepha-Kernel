@@ -35,7 +35,7 @@ const AUDIO: &[u8; acoustic::INPUT_BYTES * acoustic::INPUTS] =
 const WEIGHTS: &[u8; mnist::WEIGHTS_BYTES] = include_bytes!(concat!(env!("OUT_DIR"), "/mnist-weights.bin"));
 #[cfg(not(feature = "phase2-sweep"))]
 const IMAGES: &[u8; mnist::IMAGES_BYTES] = include_bytes!(concat!(env!("OUT_DIR"), "/mnist-images.bin"));
-const TRIALS: u32 = if cfg!(feature = "phase2-migrate") { 6 }
+const TRIALS: u32 = if cfg!(feature = "phase2-migrate") && !cfg!(feature = "phase3-batch") { 6 }
                     else if cfg!(feature = "phase2-sweep") { 7 } else { 8 };
 const WORDS: usize = 11;
 
@@ -49,6 +49,8 @@ static mut MICROPHONE: phase2_sweep::SpeechWorkspace = phase2_sweep::SpeechWorks
 static READY: AtomicU32 = AtomicU32::new(0);
 static QUEUED: AtomicU32 = AtomicU32::new(0);
 static TRIAL: AtomicU32 = AtomicU32::new(0);
+#[cfg(feature = "phase3-batch")]
+static EPISODE: AtomicU32 = AtomicU32::new(0);
 static SEQUENCE: AtomicU32 = AtomicU32::new(0);
 static RELEASES: [AtomicU32; TRIALS as usize] = [const { AtomicU32::new(0) }; TRIALS as usize];
 static RESULTS: [AtomicU32; TRIALS as usize * 3 * WORDS] =
@@ -89,6 +91,14 @@ fn row(trial: u32, model: usize) -> &'static [AtomicU32] {
 
 fn publish(trial: u32, model: usize, start: u32, output: [u32; 3]) {
     let stamp = port::time();
+    #[cfg(feature = "phase3-lookahead")]
+    if model == 0 {
+        port::retire_release(task(3));
+    }
+    #[cfg(feature = "phase3-placement-holdout")]
+    if model == 1 && phase2_migrate::staggered(trial) {
+        port::retire_release(task(4));
+    }
     let record = row(trial, model);
     for (word, value) in record.iter().zip(
         [start, stamp, output[0], output[1], output[2], port::cpu() as u32])
@@ -105,10 +115,13 @@ fn vision(workspace: &mut mnist::Workspace, model: usize) -> ! {
         port::take_notification();
         let trial = TRIAL.load(Acquire);
         let start = port::time();
+        #[cfg(feature = "phase3-placement-holdout")]
+        phase2_migrate::record_a_release(trial);
         #[cfg(not(feature = "phase2-sweep"))]
         let out = workspace.predict(WEIGHTS, IMAGES, trial / 2 + u32::from(model == 2)).unwrap();
         #[cfg(feature = "phase2-sweep")]
-        let out = phase2_sweep::vision(workspace, sample(trial), model, RELEASES[trial as usize].load(Acquire));
+        let out = phase2_sweep::vision(workspace, sample(trial), workload(trial), model,
+                                       RELEASES[trial as usize].load(Acquire));
         publish(trial, model, start, [out.label, out.digest, out.margin]);
     }
 }
@@ -127,7 +140,18 @@ extern "C" fn second_camera() -> ! {
 
 #[cfg(feature = "phase2-sweep")]
 fn sample(trial: u32) -> u32 {
-    if cfg!(feature = "phase2-migrate") { trial / 3 } else { trial }
+    #[cfg(feature = "phase3-batch")]
+    return (trial + EPISODE.load(Acquire)*7) % 23;
+    #[cfg(all(not(feature = "phase3-batch"), feature = "phase3-placement-holdout"))]
+    return [8, 13][workload(trial) as usize];
+    #[cfg(not(any(feature = "phase3-batch", feature = "phase3-placement-holdout")))]
+    return workload(trial);
+}
+
+#[cfg(feature = "phase2-sweep")]
+fn workload(trial: u32) -> u32 {
+    if cfg!(feature = "phase2-migrate") && !cfg!(feature = "phase3-batch") { trial / 3 }
+    else { trial }
 }
 
 #[cfg(not(feature = "phase2-sweep"))]
@@ -160,7 +184,12 @@ extern "C" fn audio() -> ! {
         port::take_notification();
         let trial = TRIAL.load(Acquire);
         let start = port::time();
-        let result = phase2_sweep::speech(workspace, sample(trial), RELEASES[trial as usize].load(Acquire));
+        let mode = if cfg!(feature = "phase3-placement-holdout") && workload(trial) == 1 { 6 }
+                   else { workload(trial) };
+        let release = RELEASES[trial as usize].load(Acquire);
+        #[cfg(feature = "phase3-late-target")]
+        phase2_migrate::speech_burst(trial, workspace, release);
+        let result = phase2_sweep::speech(workspace, sample(trial), mode, release);
         publish(trial, 1, start, result);
     }
 }
@@ -195,17 +224,28 @@ extern "C" fn control() -> ! {
     let mut rx = critical_section::with(|cs| RECEIVER.borrow(cs).borrow_mut().take().unwrap());
     #[cfg(feature = "pipeline-rx")]
     let mut previous_trial = u32::MAX;
+    #[cfg(feature = "phase3-batch")]
+    let mut previous_episode = u32::MAX;
     #[allow(unused_mut)]
     let mut threshold = 32;
     loop {
         port::take_notification();
         let trial = TRIAL.load(Acquire);
+        #[cfg(feature = "phase3-batch")]
+        {
+            let episode = EPISODE.load(Acquire);
+            if episode != previous_episode {
+                previous_trial = u32::MAX;
+                previous_episode = episode;
+            }
+        }
         #[cfg(feature = "pipeline-rx")]
         if trial != previous_trial {
             if RX_AT[trial as usize].load(Acquire) == 0 {
                 continue;
             }
-            let commands = if cfg!(all(feature = "phase2-sweep", not(feature = "phase2-migrate")))
+            let commands = if cfg!(any(feature = "phase3-batch",
+                all(feature = "phase2-sweep", not(feature = "phase2-migrate"))))
                 && trial == 5 { 3 } else { 1 };
             for i in 0..commands {
                 let mut frame = [0u8; 8];
@@ -227,7 +267,8 @@ extern "C" fn control() -> ! {
             let decision = r[2].load(Relaxed) | (u32::from(r[4].load(Relaxed) < threshold) << 7);
             r[6].store(decision, Relaxed);
             r[7].store(port::time(), Relaxed);
-            if cfg!(all(feature = "phase2-sweep", not(feature = "phase2-migrate")))
+            if cfg!(any(feature = "phase3-batch",
+                all(feature = "phase2-sweep", not(feature = "phase2-migrate"))))
                 && matches!(trial, 0 | 2)
             {
                 send_report(trial, model);
@@ -264,7 +305,13 @@ fn send_report(trial: u32, model: usize) {
     r[8].store(port::time(), Relaxed);
     let start = timer::get_cycle_count();
     assert_eq!(uart.write_bytes(&frame).unwrap(), frame.len());
-    while uart.flush().is_err() {
+    loop {
+        // The shifter can still report idle while a newly queued byte is in
+        // the FIFO. Use the same joint hardware test as ESP-IDF.
+        let status = unsafe { &*esp_hal::peripherals::UART0::PTR }.status().read();
+        if status.txfifo_cnt().bits() == 0 && status.st_utx_out().bits() == 0 {
+            break;
+        }
         assert!(timer::get_cycle_count().wrapping_sub(start) < 4_800_000);
     }
     r[9].store(port::time(), Relaxed);
@@ -277,7 +324,7 @@ fn send_report(trial: u32, model: usize) {
 
 #[cfg(feature = "phase2-sweep")]
 fn models(trial: u32) -> usize {
-    if cfg!(feature = "phase2-migrate") { 3 }
+    if cfg!(feature = "phase2-migrate") && !cfg!(feature = "phase3-batch") { 3 }
     else { [1, 1, 2, 2, 3, 2, 3][trial as usize] }
 }
 
@@ -286,8 +333,14 @@ fn models(trial: u32) -> usize {
     2 + ((trial ^ (trial / 2)) & 1) as usize
 }
 
-extern "C" fn supervise() -> ! {
-    for trial in 0..TRIALS {
+fn run_episode() {
+    let first = if cfg!(feature = "phase3-w7") { 6 } else { 0 };
+    for trial in first..TRIALS {
+        #[cfg(feature = "phase3-batch")]
+        {
+            RX_AT[trial as usize].store(0, Relaxed);
+            phase2_migrate::prepare_trial(trial);
+        }
         TRIAL.store(trial, Release);
         RELEASES[trial as usize].store(port::time(), Relaxed);
         #[cfg(feature = "pipeline-rx")]
@@ -310,19 +363,26 @@ extern "C" fn supervise() -> ! {
         }
         assert_eq!(READY.load(Acquire) | QUEUED.load(Acquire), 0);
     }
+}
+
+fn report_episode(show_trace: bool) {
     let (events, overflow) = port::trace_len();
     let [pro, app] = port::ipis();
-    let header = if cfg!(feature = "phase2-migrate") {
+    let header = if cfg!(feature = "phase3-batch") {
+        c"HEPHA ESP32 PHASE3 240000000 1000 %u %u %u %u\n"
+    } else if cfg!(feature = "phase2-migrate") {
         c"HEPHA ESP32 MIGRATE 240000000 1000 %u %u %u %u\n"
     } else if cfg!(feature = "phase2-sweep") {
         c"HEPHA ESP32 PHASE2 240000000 1000 %u %u %u %u\n"
     } else {
         c"HEPHA ESP32 PIPELINE 240000000 1000 %u %u %u %u\n"
     };
+    let events = if show_trace { events } else { 0 };
     unsafe { ets_printf(header.as_ptr(), pro, app, events as u32, overflow as u32) };
-    for trial in 0..TRIALS {
+    let first = if cfg!(feature = "phase3-w7") { 6 } else { 0 };
+    for trial in first..TRIALS {
         #[cfg(feature = "phase2-migrate")]
-        phase2_migrate::write_witness(trial);
+        phase2_migrate::write_witness(trial, models(trial));
         #[cfg(feature = "pipeline-rx")]
         unsafe {
             ets_printf(c"HEPHA ESP32 RX %u %u\n".as_ptr(), trial, RX_AT[trial as usize].load(Acquire))
@@ -343,6 +403,38 @@ extern "C" fn supervise() -> ! {
         unsafe { ets_printf(c"HEPHA ESP32 SWITCH %u %u %u %u\n".as_ptr(), stamp, core, kind, thread) };
     }
     unsafe { ets_printf(c"HEPHA ESP32 DONE %u\n".as_ptr(), SEQUENCE.load(Relaxed)) };
+}
+
+extern "C" fn supervise() -> ! {
+    #[cfg(not(feature = "phase3-batch"))]
+    {
+        run_episode();
+        report_episode(true);
+    }
+    #[cfg(feature = "phase3-batch")]
+    {
+        let opened = port::time();
+        let mut episode = 0;
+        loop {
+            EPISODE.store(episode, Release);
+            SEQUENCE.store(0, Relaxed);
+            unsafe { ets_printf(c"HEPHA ESP32 EPISODE %u\n".as_ptr(), episode) };
+            run_episode();
+            report_episode(episode == 0);
+            if episode == 0 {
+                port::pause_trace();
+            }
+            episode += 1;
+            let elapsed = port::time().wrapping_sub(opened);
+            if (cfg!(feature = "phase3-endurance") && elapsed >= 1_800_000_000)
+                || (!cfg!(feature = "phase3-endurance") && episode == 100)
+            {
+                port::report_stack_use();
+                unsafe { ets_printf(c"HEPHA ESP32 BATCH-DONE %u %u\n".as_ptr(), episode, elapsed) };
+                break;
+            }
+        }
+    }
     port::idle()
 }
 

@@ -10,10 +10,13 @@ const FIRST_LAYER_BYTES: usize = 120;
 const SECOND_LAYER_BYTES: usize = 24 * (108 + 1);
 const THIRD_LAYER_BYTES: usize = 48 * (216 + 1);
 const TILE_PIXELS: usize = 4;
+const FINE_THIRD_PIXELS: usize = 2;
 pub const EARLY_UNIT: u16 = 196usize.div_ceil(TILE_PIXELS) as u16;
 const SECOND_END: u16 = EARLY_UNIT + 49usize.div_ceil(TILE_PIXELS) as u16;
 const THIRD_END: u16 = SECOND_END + 16usize.div_ceil(TILE_PIXELS) as u16;
 pub const FINAL_UNIT: u16 = THIRD_END + 1;
+pub const REFINEMENT_MACS: u32 = 49*4*108*24 + 16*4*216*48 + 768*96 + 96*10;
+pub const FINE_FINAL_UNIT: u16 = SECOND_END + 16usize.div_ceil(FINE_THIRD_PIXELS) as u16 + 1;
 
 /// Number of fully committed tiles. This position identifies the next unit.
 #[derive(Clone, Copy)]
@@ -21,6 +24,13 @@ pub struct Cursor(u16);
 
 impl Cursor {
     pub fn completed(self) -> u16 { self.0 }
+
+    pub fn remaining_fine_macs(self) -> u32 {
+        let second_pixels = 49u32.saturating_sub(u32::from(self.0.saturating_sub(EARLY_UNIT))*4);
+        let third_pixels = 16u32.saturating_sub(u32::from(self.0.saturating_sub(SECOND_END))*2);
+        let classifier = u32::from(self.0 < FINE_FINAL_UNIT)*(768*96 + 96*10);
+        second_pixels*4*108*24 + third_pixels*4*216*48 + classifier
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -93,9 +103,10 @@ impl Workspace {
         conv_pool(&self.pixels, 28, 1, &mut self.pool_a, &conv1);
     }
 
-    pub fn begin_pixels(&mut self, weights: &[u8; WEIGHTS_BYTES], pixels: &[u8; 784]) {
+    pub fn begin_pixels(&mut self, weights: &[u8; WEIGHTS_BYTES], pixels: &[u8; 784]) -> Cursor {
         self.prepare(pixels);
         self.first_pool(weights);
+        Cursor(EARLY_UNIT)
     }
 
     pub fn prepare(&mut self, pixels: &[u8; 784]) -> Cursor {
@@ -137,28 +148,47 @@ impl Workspace {
     pub fn step_with_scores(&mut self, weights: &[u8; WEIGHTS_BYTES], cursor: &mut Cursor)
         -> Option<(Prediction, [i8; 10])>
     {
+        self.step_tiled::<TILE_PIXELS>(weights, cursor)
+    }
+
+    pub fn step_fine(&mut self, weights: &[u8; WEIGHTS_BYTES], cursor: &mut Cursor) -> Option<Prediction> {
+        self.step_fine_with_scores(weights, cursor).map(|(prediction, _)| prediction)
+    }
+
+    pub fn step_fine_with_scores(&mut self, weights: &[u8; WEIGHTS_BYTES], cursor: &mut Cursor)
+        -> Option<(Prediction, [i8; 10])>
+    {
+        self.step_tiled::<FINE_THIRD_PIXELS>(weights, cursor)
+    }
+
+    fn step_tiled<const THIRD_PIXELS: usize>(&mut self, weights: &[u8; WEIGHTS_BYTES], cursor: &mut Cursor)
+        -> Option<(Prediction, [i8; 10])>
+    {
         let unit = cursor.0;
+        let third_end = SECOND_END + 16usize.div_ceil(THIRD_PIXELS) as u16;
         let mut data: &[u8];
         let result = match unit {
             0..EARLY_UNIT => {
                 data = &weights[..FIRST_LAYER_BYTES];
                 let layer = Layer::read(&mut data, 9, 12, (5, 8));
-                conv_pool_tile(&self.pixels, 28, 1, &mut self.pool_a, &layer, unit as usize);
+                conv_pool_tile(&self.pixels, 28, 1, &mut self.pool_a, &layer, unit as usize, TILE_PIXELS);
                 None
             }
             EARLY_UNIT..SECOND_END => {
                 data = &weights[FIRST_LAYER_BYTES..][..SECOND_LAYER_BYTES];
                 let layer = Layer::read(&mut data, 108, 24, (5, 9));
-                conv_pool_tile(&self.pool_a, 14, 12, &mut self.pool_b, &layer, (unit-EARLY_UNIT) as usize);
+                conv_pool_tile(&self.pool_a, 14, 12, &mut self.pool_b, &layer,
+                               (unit-EARLY_UNIT) as usize, TILE_PIXELS);
                 None
             }
-            SECOND_END..THIRD_END => {
+            unit if unit < third_end => {
                 data = &weights[FIRST_LAYER_BYTES+SECOND_LAYER_BYTES..][..THIRD_LAYER_BYTES];
                 let layer = Layer::read(&mut data, 216, 48, (3, 9));
-                conv_pool_tile(&self.pool_b, 7, 24, &mut self.pool_a[..768], &layer, (unit-SECOND_END) as usize);
+                conv_pool_tile(&self.pool_b, 7, 24, &mut self.pool_a[..768], &layer,
+                               (unit-SECOND_END) as usize, THIRD_PIXELS);
                 None
             }
-            THIRD_END => {
+            unit if unit == third_end => {
                 let scores = self.classifier(&weights[FIRST_LAYER_BYTES+SECOND_LAYER_BYTES+THIRD_LAYER_BYTES..]);
                 Some((summarize(&scores), scores))
             }
@@ -221,10 +251,11 @@ fn conv_pool(input: &[i8], size: usize, channels: usize, output: &mut [i8], laye
 
 fn conv_pool_tile(
     input: &[i8], size: usize, channels: usize, output: &mut [i8], layer: &Layer<'_>, tile: usize,
+    pixels: usize,
 ) {
     let width = layer.bias.len();
-    let start = tile * TILE_PIXELS;
-    let end = (start + TILE_PIXELS).min(output.len() / width);
+    let start = tile * pixels;
+    let end = (start + pixels).min(output.len() / width);
     conv_pool_rows(input, size, channels, &mut output[start*width..end*width], layer, start);
 }
 

@@ -106,6 +106,11 @@ impl Execution {
         Ok(())
     }
 
+    #[cfg(feature = "phase3-protected")]
+    pub(crate) fn planned_units(&self) -> u16 {
+        self.plan.units
+    }
+
     pub(crate) fn checkpoint(
         &mut self, completed: u16, margin: Option<u32>, cycles: u32, expired: bool,
     ) -> Result<Status, TransitionError> {
@@ -133,6 +138,17 @@ impl Execution {
         };
         Ok(self.status)
     }
+}
+
+/// Compare the latest completion of a running segment and a registered peer.
+/// All times are relative to the decision point and use the same unit.
+#[cfg(any(target_arch = "xtensa", test))]
+pub(crate) fn migration_gain(remaining: u32, peer_release: u32, peer_work: u32,
+                             transfer: u32) -> u32 {
+    let stay = remaining.max(peer_release).saturating_add(peer_work);
+    let move_job = remaining.saturating_add(transfer);
+    let move_peer = peer_release.saturating_add(peer_work);
+    stay.saturating_sub(move_job.max(move_peer))
 }
 
 #[cfg(test)]
@@ -216,5 +232,12 @@ mod tests {
             assert!(job.start(false).is_err());
             assert!(job.status.terminal());
         }
+    }
+
+    #[test]
+    fn only_overlapping_releases_recoup_the_transfer() {
+        assert_eq!(migration_gain(115_000, 53_000, 150_000, 300), 62_000);
+        assert_eq!(migration_gain(115_000, 125_000, 150_000, 300), 0);
+        assert_eq!(migration_gain(100, 0, 10, 30), 0);
     }
 }

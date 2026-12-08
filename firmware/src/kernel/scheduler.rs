@@ -287,6 +287,14 @@ impl Scheduler {
         Some(self.wait(Channel::Notification, None))
     }
 
+    #[cfg(target_arch = "xtensa")]
+    pub(crate) fn set_worker_priority(&mut self, thread: Thread, priority: u8) {
+        let actor = &mut self.tasks[thread.0];
+        assert!(!matches!(actor.state, State::Empty | State::Finished)
+                && actor.priority != IDLE_PRIORITY && priority != IDLE_PRIORITY);
+        actor.priority = priority;
+    }
+
     pub(crate) fn notify_thread(&mut self, thread: Thread, priority: Option<u8>) -> Result<(), NotifyError> {
         let task = &mut self.tasks[thread.0];
         if matches!(task.state, State::Empty | State::Finished) || task.priority == IDLE_PRIORITY {

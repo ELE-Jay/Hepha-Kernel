@@ -16,6 +16,9 @@ mod uart_dma;
 #[cfg(feature = "phase2-resources")]
 #[path = "phase2_resources.rs"]
 mod resources;
+#[cfg(feature = "phase3-protected")]
+#[path = "phase3_protected.rs"]
+mod protected;
 #[allow(dead_code)]
 #[path = "src/mnist.rs"]
 mod mnist;
@@ -24,10 +27,14 @@ const HZ: u32 = 168_000_000;
 const BAUD: u32 = 115_200;
 const K: u32 = HZ / 1000;
 const IMAGE_DUE: u32 = 250 * K;
+const FINAL_UNIT: u16 = if cfg!(feature = "phase3-fine") { mnist::FINE_FINAL_UNIT }
+                       else { mnist::FINAL_UNIT };
 const UART_DUE: u32 = 20 * K;
 const AI_BUDGET: u32 = 125 * K;
 const PHASES: [u32; 3] = [5, 20, 35];
 const CASES: usize = 6;
+const WINDOWS: usize = 3*CASES;
+const CAPTURED: usize = if cfg!(feature = "phase3-formal") { 3*WINDOWS } else { WINDOWS };
 const PIXELS: usize = 784;
 const MODEL: &[u8; mnist::WEIGHTS_BYTES] = include_bytes!(concat!(env!("OUT_DIR"), "/mnist-weights.bin"));
 const HEAD: &[u8; mnist::EXIT_HEAD_BYTES] = include_bytes!(concat!(env!("OUT_DIR"), "/mnist-exit-head.bin"));
@@ -38,9 +45,10 @@ const FIELDS: usize = 24;
 
 #[used]
 #[unsafe(no_mangle)]
-static HEPHA_PHASE2_UNIFIED: [AtomicU32; HEADER + 3*CASES*FIELDS] =
-    [const { AtomicU32::new(0) }; HEADER + 3*CASES*FIELDS];
+static HEPHA_PHASE2_UNIFIED: [AtomicU32; HEADER + CAPTURED*FIELDS] =
+    [const { AtomicU32::new(0) }; HEADER + CAPTURED*FIELDS];
 
+#[cfg(not(feature = "phase3-protected"))]
 static mut MODEL_A: mnist::Workspace = mnist::Workspace::new();
 static mut MODEL_B: mnist::Workspace = mnist::Workspace::new();
 static MODEL_IN: [Mailbox; 2] = [const { Mailbox::new() }; 2];
@@ -67,7 +75,15 @@ fn row(trial: usize) -> &'static [AtomicU32] {
     &HEPHA_PHASE2_UNIFIED[HEADER + trial*FIELDS..][..FIELDS]
 }
 
-fn mode(trial: usize) -> usize { (trial + trial/3) % 3 }
+fn mode(trial: usize) -> usize {
+    if cfg!(feature = "phase3-formal") { 2 } else { (trial + trial/3) % 3 }
+}
+
+fn case(trial: usize) -> usize { (trial % WINDOWS) / 3 }
+
+fn image_a_gated(trial: usize) -> bool {
+    !cfg!(any(feature = "phase3-protected", feature = "phase3-formal")) || case(trial) != CASES-1
+}
 
 fn ticket(slot: usize) -> co::Ticket {
     interrupt::free(|cs| JOBS.borrow(cs).get()[slot].unwrap())
@@ -78,6 +94,7 @@ fn report_done() {
     kernel::notify(supervisor).unwrap();
 }
 
+#[cfg(not(feature = "phase3-protected"))]
 extern "C" fn image_a() -> ! {
     // Each native worker is the sole borrower of its own activation workspace.
     classify(unsafe { &mut *(&raw mut MODEL_A) }, 0)
@@ -90,7 +107,7 @@ extern "C" fn image_b() -> ! {
 fn classify(work: &mut mnist::Workspace, worker: usize) -> ! {
     loop {
         let trial = MODEL_IN[worker].receive() as usize;
-        let sample = trial/3 + worker;
+        let sample = case(trial) + worker;
         let ticket = ticket(worker);
         let started = DWT::cycle_count();
         let mut cursor = work.prepare(black_box(INPUTS[sample*PIXELS..][..PIXELS].try_into().unwrap()));
@@ -100,8 +117,12 @@ fn classify(work: &mut mnist::Workspace, worker: usize) -> ! {
         let result = loop {
             let stage = cursor.completed();
             co::begin(ticket, stage).unwrap();
-            let output = black_box(black_box(&mut *work).step(MODEL, &mut cursor));
-            let candidate = (worker == 0 && cursor.completed() == mnist::EARLY_UNIT)
+            let output = if cfg!(feature = "phase3-fine") {
+                black_box(black_box(&mut *work).step_fine(MODEL, &mut cursor))
+            } else {
+                black_box(black_box(&mut *work).step(MODEL, &mut cursor))
+            };
+            let candidate = (worker == 0 && image_a_gated(trial) && cursor.completed() == mnist::EARLY_UNIT)
                 .then(|| black_box(mnist::early_prediction(&work.exit_features(), HEAD)));
             let point = co::inference_checkpoint(ticket, co::Progress {
                 stage, completed_units: cursor.completed(),
@@ -147,7 +168,7 @@ fn sender(which: usize) -> ! {
         let mut frame = [0; 16];
         frame[..4].copy_from_slice(&0x3146_5053u32.to_le_bytes());
         frame[4..8].copy_from_slice(&id.to_le_bytes());
-        frame[8..12].copy_from_slice(&PHASES[(trial/3)%PHASES.len()].to_le_bytes());
+        frame[8..12].copy_from_slice(&PHASES[case(trial)%PHASES.len()].to_le_bytes());
         let checksum = frame[..12].iter().fold(2166136261u32, |h, &byte| (h ^ u32::from(byte)).wrapping_mul(16777619));
         frame[12..].copy_from_slice(&checksum.to_le_bytes());
         let mut uart = interrupt::free(|cs| TX.borrow(cs).borrow_mut().take().unwrap());
@@ -168,36 +189,50 @@ fn sender(which: usize) -> ! {
 
 extern "C" fn supervisor() -> ! {
     interrupt::free(|cs| SUPERVISOR.borrow(cs).set(kernel::current_thread()));
-    let models = [kernel::spawn(image_a, 5376, 12).unwrap(), kernel::spawn(image_b, 5376, 14).unwrap()];
+    #[cfg(feature = "phase3-protected")]
+    let first = protected::spawn();
+    #[cfg(not(feature = "phase3-protected"))]
+    let first = kernel::spawn(image_a, 5376, 12).unwrap();
+    let models = [first, kernel::spawn(image_b, 5376, 14).unwrap()];
     let senders = [kernel::spawn(uart_lo, 2048, 13).unwrap(), kernel::spawn(uart_hi, 2048, 11).unwrap()];
     #[cfg(feature = "phase2-resources")]
     kernel::spawn(resources::sensor, 1024, 7).unwrap();
+    #[cfg(feature = "phase3-protected")]
+    protected::spawn_probe();
     kernel::sleep(1);
     #[cfg(feature = "phase2-resources")]
     let mut run = resources::Study::new();
-    let passes = if cfg!(feature = "phase2-resources") { 20 } else { 1 };
+    let passes = if cfg!(feature = "phase3-sustain") { 640 }
+                 else if cfg!(feature = "phase3-formal") { 3 }
+                 else if cfg!(feature = "phase2-resources") && !cfg!(feature = "phase3-protected") { 20 }
+                 else { 1 };
     trace::start();
     for pass in 0..passes {
-        for trial in 0..3*CASES {
-            run_window(models, senders, trial);
+        for trial in 0..WINDOWS {
+            let at = if cfg!(feature = "phase3-formal") { pass*WINDOWS + trial } else { trial };
+            run_window(models, senders, at);
             #[cfg(feature = "phase2-resources")]
-            run.observe(pass, trial, row(trial));
+            run.observe(pass, trial, row(at));
         }
         if pass == 0 {
             trace::stop();
-            #[cfg(feature = "phase2-resources")]
+            #[cfg(all(feature = "phase2-resources", not(feature = "phase3-formal")))]
             resources::use_scratch();
         }
     }
     #[cfg(feature = "phase2-resources")]
     run.finish(passes);
+    #[cfg(feature = "phase3-protected")]
+    protected::finish();
     let header = [0x4850_554e, 0x444f_4e45, HZ, CASES as u32, MARGIN, IMAGE_DUE, UART_DUE, FIELDS as u32];
     for (cell, value) in HEPHA_PHASE2_UNIFIED.iter().zip(header) { cell.store(value, Relaxed); }
+    #[cfg(feature = "phase3-sustain")]
+    asm::bkpt();
     kernel::finish_current()
 }
 
 fn run_window(models: [Thread; 2], senders: [Thread; 2], trial: usize) {
-    let sample = trial/3;
+    let sample = case(trial);
     let policy = if mode(trial) == 2 { co::Policy::StageAware } else { co::Policy::Fixed };
     let mut jobs = [None; 3];
     let stamp = DWT::cycle_count();
@@ -207,12 +242,13 @@ fn run_window(models: [Thread; 2], senders: [Thread; 2], trial: usize) {
     row(trial)[2].store(target, Relaxed);
     row(trial)[3].store(stamp, Relaxed);
     for (i, &worker) in models.iter().enumerate() {
+        let gated = i == 0 && image_a_gated(trial);
         jobs[i] = Some(co::release_inference(worker, co::Request {
             id: (trial*3+i+1) as u32, work: co::Work::Inference {model: 1, instance: (sample+i) as u16},
             deadline_cycles: IMAGE_DUE, cpu_budget_cycles: AI_BUDGET,
             result_bytes: 0, depends_on: None, policy,
-        }, Plan { units: mnist::FINAL_UNIT, early_exit_after: (i == 0).then_some(mnist::EARLY_UNIT),
-            quality: if i == 0 { Quality::MinimumMargin(MARGIN) } else { Quality::Full } }).unwrap());
+        }, Plan { units: FINAL_UNIT, early_exit_after: gated.then_some(mnist::EARLY_UNIT),
+            quality: if gated { Quality::MinimumMargin(MARGIN) } else { Quality::Full } }).unwrap());
     }
     let sender = usize::from(mode(trial) == 1);
     let tick = kernel::uptime_ticks().wrapping_add(target);
@@ -221,7 +257,11 @@ fn run_window(models: [Thread; 2], senders: [Thread; 2], trial: usize) {
         assert!(TIMER.borrow(cs).replace(Some(TimerRelease {tick, trial, worker: senders[sender], sender})).is_none());
     });
     assert!(MODEL_IN[0].send(trial as u32) && MODEL_IN[1].send(trial as u32));
-    for _ in 0..3 { kernel::take_notification(); }
+    #[cfg(feature = "phase3-protected")]
+    protected::collect(trial);
+    for _ in 0..if cfg!(feature = "phase3-protected") { 2 } else { 3 } {
+        kernel::take_notification();
+    }
 }
 
 #[exception]
@@ -245,6 +285,10 @@ fn SysTick() {
                 JOBS.borrow(cs).set(jobs);
             });
             assert!(TX_IN[wake.sender].send(wake.trial as u32));
+            #[cfg(feature = "phase3-protected")]
+            if wake.trial == 0 {
+                protected::trigger_probe();
+            }
         });
     } else {
         kernel::tick();

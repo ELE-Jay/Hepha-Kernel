@@ -24,6 +24,13 @@ classic ESP32. The [Phase II report](PHASE2_FINAL_REPORT.md) contains
 the same-board three-RTOS comparison, measured time and allocation
 costs, and the limits of the demonstrated policies.
 
+Phase III adds same-model native RTOS comparisons, deadline-aware ESP32
+placement, protected STM32 inference with physical I/O, and board resource
+measurements. The [Phase III report](PHASE3_FINAL_REPORT.md) includes the
+matched comparisons and recorded regressions. The
+[experiment protocol](docs/PHASE3_EXPERIMENT_PROTOCOL.md) provides the
+build, capture and offline replay commands.
+
 ## Wasm execution
 
 The [model](firmware/model.rs) is written in Rust. Hepha builds the same
