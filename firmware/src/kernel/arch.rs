@@ -11,18 +11,33 @@ pub(super) fn stack(entry: Entry, bytes: usize) -> (usize, usize, usize) {
     // u64 storage gives the hardware exception frame 8-byte alignment.
     let words = alloc::boxed::Box::leak(vec![0u64; bytes.div_ceil(8)].into_boxed_slice());
     let base = words.as_mut_ptr();
-    let bottom = base.addr();
+    let bottom = base.expose_provenance();
     let top = bottom + words.len() * size_of::<u64>();
+    let frame = unsafe { initial_frame(top, entry as usize, 0, [0; 3]) };
+    (frame, bottom, top)
+}
 
-    // PendSV restores EXC_RETURN and r4-r11 first. Exception return then
-    // restores r0-r3, r12, lr, pc and xPSR from the hardware frame.
-    let frame = unsafe { base.add(words.len()).cast::<u32>().sub(17) };
+pub(super) const THREAD_PSP: u32 = 0xffff_fffd;
+pub(super) const THREAD_PSP_FP: u32 = 0xffff_ffed;
+pub(super) const BASIC_WORDS: usize = 8;
+pub(super) const SOFTWARE_WORDS: usize = 9;
+pub(super) const HIGH_FP_WORDS: usize = 16;
+pub(super) const LOW_FP_WORDS: usize = 18;
+
+/// The caller owns a zeroed, aligned stack with space for the initial frame.
+pub(super) unsafe fn initial_frame(top: usize, pc: usize, lr: usize, args: [u32; 3]) -> usize {
+    // Software restores EXC_RETURN and r4-r11. The CPU restores the remainder.
+    let frame = (top as *mut u32).wrapping_sub(SOFTWARE_WORDS + BASIC_WORDS);
     unsafe {
-        frame.write(0xffff_fffd);
-        frame.add(15).write(entry as usize as u32 & !1);
-        frame.add(16).write(1 << 24);
+        frame.write(THREAD_PSP);
+        for (register, value) in args.into_iter().enumerate() {
+            frame.add(SOFTWARE_WORDS + register).write(value);
+        }
+        frame.add(SOFTWARE_WORDS + 5).write(lr as u32);
+        frame.add(SOFTWARE_WORDS + 6).write(pc as u32 & !1);
+        frame.add(SOFTWARE_WORDS + 7).write(1 << 24);
     }
-    (frame as usize, bottom, top)
+    frame.expose_provenance()
 }
 
 pub(super) fn request_switch() {
@@ -57,6 +72,19 @@ global_asm!(
     "tst lr, #4",
     "beq 1f",
     "mrs r0, psp",
+    "mrs r1, control",
+    "tst r1, #1",
+    "beq 2f",
+    // Validate an unprivileged PSP before any privileged store to that stack.
+    "push {{r0, lr}}",
+    "mov r1, lr",
+    "bl hepha_check_user_save",
+    "mov r2, r0",
+    "pop {{r0, lr}}",
+    "cbnz r2, 2f",
+    "movs r0, #0",
+    "b 1f",
+    "2:",
     "tst lr, #0x10",
     "it eq",
     "vstmdbeq r0!, {{s16-s31}}",

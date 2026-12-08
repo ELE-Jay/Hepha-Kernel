@@ -113,32 +113,34 @@ impl Mailbox {
         }
     }
 
-    fn channel(&self) -> Channel {
+    pub(super) fn channel(&self) -> Channel {
         Channel::Mailbox(self as *const Self as usize)
     }
 
     /// Send a word from a task or ISR. A full mailbox returns false.
     pub fn send(&self, value: u32) -> bool {
-        locked(|scheduler, cs| {
-            if scheduler.deliver(self.channel(), value) {
-                request_if_needed(scheduler);
-                return true;
-            }
-            let mut queue = self.queue.borrow(cs).borrow_mut();
-            if queue.len == MAILBOX_CAPACITY {
-                return false;
-            }
-            let end = (queue.start + queue.len) % MAILBOX_CAPACITY;
-            queue.values[end] = value;
-            queue.len += 1;
-            true
-        })
+        locked(|scheduler, cs| self.send_locked(scheduler, cs, value))
+    }
+
+    pub(super) fn send_locked(&self, scheduler: &mut super::Scheduler, cs: &CriticalSection, value: u32) -> bool {
+        if scheduler.deliver(self.channel(), value) {
+            request_if_needed(scheduler);
+            return true;
+        }
+        let mut queue = self.queue.borrow(cs).borrow_mut();
+        if queue.len == MAILBOX_CAPACITY {
+            return false;
+        }
+        let end = (queue.start + queue.len) % MAILBOX_CAPACITY;
+        queue.values[end] = value;
+        queue.len += 1;
+        true
     }
 
     pub fn receive(&'static self) -> u32 {
         require_task();
         let delivery = locked(|scheduler, cs| {
-            if let Some(value) = self.queue.borrow(cs).borrow_mut().pop() {
+            if let Some(value) = self.pop_locked(cs) {
                 return Ok(value);
             }
             let thread = scheduler.wait(self.channel(), None);
@@ -152,7 +154,11 @@ impl Mailbox {
     }
 
     pub fn try_receive(&self) -> Option<u32> {
-        interrupt::free(|cs| self.queue.borrow(cs).borrow_mut().pop())
+        interrupt::free(|cs| self.pop_locked(cs))
+    }
+
+    pub(super) fn pop_locked(&self, cs: &CriticalSection) -> Option<u32> {
+        self.queue.borrow(cs).borrow_mut().pop()
     }
 }
 

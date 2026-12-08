@@ -23,12 +23,15 @@ MASK32 = (1 << 32) - 1
 WITNESS_VERSIONS = {"MELDRT_WITNESS": 1, "HEPHA_WITNESS": 2,
                     "HEPHA_KERNEL_WITNESS": 3, "HEPHA_EXECUTION_WITNESS": 4,
                     "HEPHA_MELDRT_WITNESS": 5, "HEPHA_DMA_WITNESS": 6, "HEPHA_MPU_HOST_WITNESS": 7,
-                    "HEPHA_MULTIMODEL_WITNESS": 8, "HEPHA_PROGRESS_WITNESS": 9}
+                    "HEPHA_MULTIMODEL_WITNESS": 8, "HEPHA_PROGRESS_WITNESS": 9,
+                    "HEPHA_USER_HOST_WITNESS": 10}
 WITNESS_MAGIC = {1: 0x4d525431, 2: 0x48455032, 3: 0x48455033, 4: 0x48455034,
-                 5: 0x48455035, 6: 0x48455036, 7: 0x48455037, 8: 0x48455038, 9: 0x48455039}
+                 5: 0x48455035, 6: 0x48455036, 7: 0x48455037, 8: 0x48455038, 9: 0x48455039,
+                 10: 0x4845503a}
 ISOLATION_MASK = {version: 0xfff for version in WITNESS_VERSIONS.values()}
 ISOLATION_MASK[1] = 0xff
-KERNEL_MASK = {1: 0, 2: 3, 3: 0x1f, 4: 0x1f, 5: 0xff, 6: 0x1ff, 7: 0x3ff, 8: 0x7ff, 9: 0x7ff}
+KERNEL_MASK = {1: 0, 2: 3, 3: 0x1f, 4: 0x1f, 5: 0xff, 6: 0x1ff, 7: 0x3ff, 8: 0x7ff,
+               9: 0x7ff, 10: 0x7ff}
 MPU_CONTROL = struct.Struct("<4I")
 MULTIMODEL_CONTROL = {8: struct.Struct("<38I"), 9: struct.Struct("<42I")}
 MULTIMODEL_SEEDS = (1, 3, 2)
@@ -83,23 +86,26 @@ def mpu_witness(build):
     return [address, size]
 
 
-def mpu_decode(path):
+def mpu_decode(path, version=9):
     seed, prediction, fault, peer_canary = MPU_CONTROL.unpack(path.read_bytes())
     require(seed == 3 and prediction == classify(seed), "Unprivileged inference differs")
+    if version >= 10:
+        require(fault == 0x55534552 and peer_canary == 64, "Scheduled user task did not return")
+        return dict(seed=seed, prediction=prediction, outcome="returned", private_arena_bytes=64)
     require(fault == 0x82 and peer_canary == 0x51afe016, "MPU domain control differs")
     return dict(seed=seed, prediction=prediction, fault_status=fault, canary=peer_canary)
 
 
 def multimodel_witness(build, version):
     address, size, _ = sram_symbol(build, ("HEPHA_MULTIMODEL_CONTROL",))
-    require(size == MULTIMODEL_CONTROL[version].size * 2 * len(MULTIMODEL_SEEDS),
+    require(size == MULTIMODEL_CONTROL[min(version, 9)].size * 2 * len(MULTIMODEL_SEEDS),
             "Unexpected two-stream witness size")
     return [address, size]
 
 
 def multimodel_decode(path, version):
     trials = []
-    for trial, words in enumerate(MULTIMODEL_CONTROL[version].iter_unpack(path.read_bytes())):
+    for trial, words in enumerate(MULTIMODEL_CONTROL[min(version, 9)].iter_unpack(path.read_bytes())):
         (seed, adaptive, timed, prefix_start, branch_at, released, peer_start, event, decision_at,
          branch, prefix_hash, ended, unit_us) = words[:13]
         require((seed, adaptive, timed) == (
@@ -289,7 +295,7 @@ def run(args):
                 receipt = dict(sha256=sha(raw), reset=reset)
                 if version >= 7:
                     receipt["mpu_sha256"] = sha(mpu)
-                    mpu_decode(mpu)
+                    mpu_decode(mpu, version)
                 if version >= 8:
                     receipt["multimodel_sha256"] = sha(multi)
                     multimodel_decode(multi, version)
@@ -318,7 +324,7 @@ def run(args):
         if version >= 7:
             mpu = raw.with_suffix(".mpu")
             require(sha(mpu) == receipt["mpu_sha256"], "MPU capture digest differs")
-            mpu_checks.append(dict(mpu_decode(mpu), reset=reset))
+            mpu_checks.append(dict(mpu_decode(mpu, version), reset=reset))
         if version >= 8:
             multi = raw.with_suffix(".multimodel")
             require(sha(multi) == receipt["multimodel_sha256"], "Two-stream capture digest differs")

@@ -8,6 +8,7 @@ mod arch;
 mod ipc;
 pub mod meldrt;
 mod scheduler;
+pub mod user;
 #[path = "../wasm/mod.rs"]
 pub mod wasm;
 
@@ -73,6 +74,7 @@ pub fn start() -> ! {
     assert_eq!(SCB::vect_active(), VectActive::ThreadMode);
     assert!(primask::read().is_inactive());
     assert!(!in_task());
+    user::initialize();
     add_thread(idle, 1024, IDLE_PRIORITY).expect("reserve a thread slot for idle");
     arch::start();
 }
@@ -161,5 +163,10 @@ pub fn finish_current() -> ! {
 
 #[unsafe(no_mangle)]
 extern "C" fn hepha_select_context(saved_sp: usize) -> usize {
-    locked(|scheduler, _| scheduler.switch(saved_sp))
+    locked(|scheduler, cs| {
+        let previous = scheduler.running();
+        let next_sp = scheduler.switch(saved_sp);
+        user::restore_context(scheduler, cs, previous, next_sp);
+        next_sp
+    })
 }

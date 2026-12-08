@@ -28,6 +28,9 @@ def build(args):
         env["HEPHA_TINYML_DIR"] = str(args.tinyml_dir.resolve())
         binary = "hepha-tinyml-f407"
         feature = ["--features", "tinyml-replay"]
+    if args.mpu_checks:
+        binary = "hepha-mpu-f407"
+        feature = ["--features", "mpu-checks"]
     mode = ["--offline"] if args.offline else []
     subprocess.run(["cargo", "build", "--bin", binary, "--locked", "--release",
                     "--target", TARGET, "--jobs", "2", *feature, *mode],
@@ -50,5 +53,6 @@ if __name__ == "__main__":
     workload = cli.add_mutually_exclusive_group()
     workload.add_argument("--guest-dir", type=Path)
     workload.add_argument("--tinyml-dir", type=Path)
+    workload.add_argument("--mpu-checks", action="store_true")
     cli.add_argument("--offline", action="store_true")
     build(cli.parse_args())

@@ -1,5 +1,9 @@
 # MeldRT port validation
 
+These results cover the port through witness version 9. Task-level MPU
+isolation was subsequently implemented and validated in a separate set of
+[hardware tests](../docs/user-task-isolation.md).
+
 Each result below uses three independent resets per firmware and board.
 The original flash was restored and verified on both boards. The fixture
 runner binds the compiled image, archived output references and capture
@@ -42,7 +46,5 @@ include the repeated observations of those inputs. Each image runs the
 two models in independent threads. The original engines retain their own
 performance results and workload matrices.
 
-Scope includes STM32 UART TX DMA, the bounded MPU call and single-core
-ESP32 scheduling. It leaves general per-task MPU domains, RX DMA, ESP32
-SMP and the original complete engine/OS workload matrix for subsequent
-integration and measurement.
+The results above use STM32 UART TX DMA, the original bounded MPU call and
+single-core ESP32 scheduling.

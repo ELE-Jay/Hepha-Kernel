@@ -6,7 +6,7 @@ const HANDOFF_TICKS: u8 = 2;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Thread(usize);
 
-#[cfg(target_arch = "xtensa")]
+#[cfg(any(target_arch = "arm", target_arch = "xtensa"))]
 impl Thread {
     pub(crate) fn index(self) -> usize {
         self.0
@@ -147,8 +147,10 @@ impl Scheduler {
     pub(crate) fn switch(&mut self, saved_sp: usize) -> usize {
         if let Some(current) = self.running {
             let task = &mut self.tasks[current.0];
-            assert!((task.stack_bottom..task.stack_top).contains(&saved_sp));
-            task.saved_sp = saved_sp;
+            if task.state != State::Finished {
+                assert!((task.stack_bottom..task.stack_top).contains(&saved_sp));
+                task.saved_sp = saved_sp;
+            }
         }
         let selected = self.next().expect("idle thread is ready");
         if self.running != Some(selected) {
@@ -414,6 +416,18 @@ mod tests {
         assert_eq!(dispatch(&mut scheduler), low);
         assert_eq!(scheduler.delivery(low), Some(42));
         assert_eq!(scheduler.notify_thread(high, None), Err(NotifyError::InvalidThread));
+    }
+
+    #[test]
+    fn retired_task_can_switch_without_saving_its_invalid_stack() {
+        let mut scheduler = Scheduler::new();
+        let retired = task(&mut scheduler, 1);
+        let ready = task(&mut scheduler, 2);
+        assert_eq!(dispatch(&mut scheduler), retired);
+        scheduler.finish();
+        assert_eq!(scheduler.switch(0), scheduler.tasks[ready.0].saved_sp);
+        assert_eq!(scheduler.running(), Some(ready));
+        assert_eq!(scheduler.notify_thread(retired, None), Err(NotifyError::InvalidThread));
     }
 
     #[test]

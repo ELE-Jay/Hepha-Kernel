@@ -23,7 +23,7 @@ use hepha_kernel::wasm::{Runtime, Workspace};
 #[cfg(hepha_wasm)]
 mod wasm_checks;
 
-const MAGIC: u32 = 0x48455039;
+const MAGIC: u32 = 0x4845503a;
 const DONE: u32 = 0x444f4e45;
 const HEADER: usize = 8;
 const FIELDS: usize = 15;
@@ -33,7 +33,7 @@ const RECORDS: usize = (SEEDS * MODES) as usize;
 
 #[used]
 #[unsafe(no_mangle)]
-static HEPHA_PROGRESS_WITNESS: [AtomicU32; HEADER + RECORDS * FIELDS] =
+static HEPHA_USER_HOST_WITNESS: [AtomicU32; HEADER + RECORDS * FIELDS] =
     [const { AtomicU32::new(0) }; HEADER + RECORDS * FIELDS];
 
 #[used]
@@ -55,15 +55,15 @@ static GUEST_STORAGE_TAKEN: core::sync::atomic::AtomicBool =
 static SENDER: Mutex<Cell<Option<Thread>>> = Mutex::new(Cell::new(None));
 
 fn header(index: usize, value: u32) {
-    HEPHA_PROGRESS_WITNESS[index].store(value, SeqCst);
+    HEPHA_USER_HOST_WITNESS[index].store(value, SeqCst);
 }
 
 fn put(round: u32, index: usize, value: u32) {
-    HEPHA_PROGRESS_WITNESS[HEADER + round as usize * FIELDS + index].store(value, SeqCst);
+    HEPHA_USER_HOST_WITNESS[HEADER + round as usize * FIELDS + index].store(value, SeqCst);
 }
 
 fn elapsed(round: u32) -> u32 {
-    let begin = HEPHA_PROGRESS_WITNESS[HEADER + round as usize * FIELDS + 3].load(SeqCst);
+    let begin = HEPHA_USER_HOST_WITNESS[HEADER + round as usize * FIELDS + 3].load(SeqCst);
     DWT::cycle_count().wrapping_sub(begin)
 }
 
@@ -135,7 +135,7 @@ fn meldrt_checkpoint(round: u32, sender: Thread, mode: u32, sampled: u32) -> boo
     use kernel::meldrt::{Job, ReadyPair};
 
     let now_us = sampled / 84;
-    let first_us = (sampled - HEPHA_PROGRESS_WITNESS[
+    let first_us = (sampled - HEPHA_USER_HOST_WITNESS[
         HEADER + round as usize * FIELDS + 4
     ].load(SeqCst)).div_ceil(84);
     // The continuation runs the same classifier 64 times. The sender blocks
@@ -177,7 +177,7 @@ extern "C" fn sender() -> ! {
         let bytes = [0xa5, 0x5a, round as u8, (round as u8) ^ 0xff, 1, 2, 3, 4];
         let (due_us, _) = deadlines(round / SEEDS);
         let mut pending = [Some(wire::Record { bytes: &bytes, due_us, ticket: round })];
-        let release = HEPHA_PROGRESS_WITNESS[HEADER + round as usize * FIELDS + 3].load(SeqCst);
+        let release = HEPHA_USER_HOST_WITNESS[HEADER + round as usize * FIELDS + 3].load(SeqCst);
         let (_, transfer) = wire::transmit_next(&mut uart, &mut pending, release, 0)
             .expect("round UART record");
         put(round, 7, transfer.start.wrapping_sub(release));
@@ -190,6 +190,9 @@ extern "C" fn sender() -> ! {
 extern "C" fn supervisor() -> ! {
     kernel_checks::run();
     interrupt::free(|cs| SUPERVISOR.borrow(cs).set(kernel::current_thread()));
+    for (word, value) in HEPHA_MPU_CONTROL.iter().zip(mpu::verify()) {
+        word.store(value, SeqCst);
+    }
     let sender = kernel::spawn(sender, 2048, 13).expect("UART thread slot");
     interrupt::free(|cs| SENDER.borrow(cs).set(Some(sender)));
     kernel::spawn(inference, 8192, 12).expect("inference thread slot");
@@ -252,9 +255,6 @@ fn start() -> ! {
     header(2, clocks.sysclk().to_Hz());
     cp.DCB.enable_trace();
     cp.DWT.enable_cycle_counter();
-    for (word, value) in HEPHA_MPU_CONTROL.iter().zip(mpu::verify(&mut cp.MPU)) {
-        word.store(value, SeqCst);
-    }
     // PendSV must run after every other interrupt exits.
     unsafe {
         cp.SCB.set_priority(SystemHandler::PendSV, 0xff);

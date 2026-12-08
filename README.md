@@ -74,10 +74,10 @@ python3 tools/capture.py --build build/board --output runs/f407 \
 python3 tools/capture.py --replay --build build/board --output runs/f407
 ```
 
-Each reset checks native kernel behavior, DMA and UART completion, MPU
-permissions for a bounded native inference call, and Wasm admission,
-isolation, and recovery. The workload tests native and Wasm inference with both
-fixed-priority dispatch and MeldRT.
+Each reset checks native kernel behavior, DMA and UART completion, a
+scheduled MPU-protected inference task, and Wasm admission, isolation, and
+recovery. The workload tests native and Wasm inference with both fixed-priority
+dispatch and MeldRT. [Task isolation API and hardware tests](docs/user-task-isolation.md)
 [Hardware and model replay results](results/meldrt-port.md)
 
 Hepha also builds standalone visual and acoustic replays from the original
